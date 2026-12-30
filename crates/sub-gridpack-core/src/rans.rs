@@ -719,13 +719,12 @@ pub fn decode_rans_split_count(encoded: &[u8]) -> Result<u16, RansError> {
 }
 
 #[inline(always)]
-fn refill_scalar(stream: &[u8], bpos: &mut usize, s: &mut u32) -> Result<(), RansError> {
+fn refill_scalar_tail(tail: &mut &[u8], s: &mut u32) -> Result<(), RansError> {
     if *s < RANS_L {
-        let end = bpos.checked_add(2).ok_or(RansError::TruncatedStream)?;
-        let pair = stream.get(*bpos..end).ok_or(RansError::TruncatedStream)?;
-        let w = u16::from_le_bytes([pair[0], pair[1]]);
+        let pair = tail.first_chunk::<2>().ok_or(RansError::TruncatedStream)?;
+        let w = u16::from_le_bytes(*pair);
         *s = (*s << 16) | u32::from(w);
-        *bpos = end;
+        *tail = &tail[2..];
     }
     Ok(())
 }
@@ -752,183 +751,179 @@ fn build_decode_lut_into(freq: &[u32; 256], lut: &mut [u32; PROB_SCALE as usize]
     }
 }
 
-/// Branchless 8-lane 16-bit renormalization using a single 16-byte load (`u128`)
-/// split into two 4-lane cumulative-shift refills.
+/// Refill one lane from a pre-checked 16-byte stream window (`off in {0,2,..,14}`).
 #[inline(always)]
-fn refill_8_branchless(bytes: &[u8; 16], bpos: &mut usize, s: &mut [u32; LANES]) {
-    let raw = u128::from_le_bytes(*bytes);
-
-    let word0 = raw as u64;
-    let f0 = s[0] < RANS_L;
-    let f1 = s[1] < RANS_L;
-    let f2 = s[2] < RANS_L;
-    let f3 = s[3] < RANS_L;
-    let c1 = u32::from(f0);
-    let c2 = c1 + u32::from(f1);
-    let c3 = c2 + u32::from(f2);
-    let n0 = c3 + u32::from(f3);
-    let w0 = (word0 as u32) & 0xFFFF;
-    let w1 = ((word0 >> (16 * c1)) as u32) & 0xFFFF;
-    let w2 = ((word0 >> (16 * c2)) as u32) & 0xFFFF;
-    let w3 = ((word0 >> (16 * c3)) as u32) & 0xFFFF;
-    s[0] = if f0 { (s[0] << 16) | w0 } else { s[0] };
-    s[1] = if f1 { (s[1] << 16) | w1 } else { s[1] };
-    s[2] = if f2 { (s[2] << 16) | w2 } else { s[2] };
-    s[3] = if f3 { (s[3] << 16) | w3 } else { s[3] };
-
-    let word1 = (raw >> (16 * n0)) as u64;
-    let f4 = s[4] < RANS_L;
-    let f5 = s[5] < RANS_L;
-    let f6 = s[6] < RANS_L;
-    let f7 = s[7] < RANS_L;
-    let c5 = u32::from(f4);
-    let c6 = c5 + u32::from(f5);
-    let c7 = c6 + u32::from(f6);
-    let n1 = c7 + u32::from(f7);
-    let w4 = (word1 as u32) & 0xFFFF;
-    let w5 = ((word1 >> (16 * c5)) as u32) & 0xFFFF;
-    let w6 = ((word1 >> (16 * c6)) as u32) & 0xFFFF;
-    let w7 = ((word1 >> (16 * c7)) as u32) & 0xFFFF;
-    s[4] = if f4 { (s[4] << 16) | w4 } else { s[4] };
-    s[5] = if f5 { (s[5] << 16) | w5 } else { s[5] };
-    s[6] = if f6 { (s[6] << 16) | w6 } else { s[6] };
-    s[7] = if f7 { (s[7] << 16) | w7 } else { s[7] };
-
-    *bpos += 2 * (n0 + n1) as usize;
-}
-
-#[inline(always)]
-fn refill_8_scalar(stream: &[u8], bpos: &mut usize, s: &mut [u32; LANES]) -> Result<(), RansError> {
-    for st in s.iter_mut() {
-        refill_scalar(stream, bpos, st)?;
+fn refill_one_win16(win: &[u8; 16], off: &mut usize, s: &mut u32) {
+    if *s < RANS_L {
+        let i = *off & 14;
+        let w = u32::from(u16::from_le_bytes([win[i], win[i + 1]]));
+        *s = (*s << 16) | w;
+        *off += 2;
     }
-    Ok(())
 }
 
 fn decode_chunk_u8(
     lut: &[u32; PROB_SCALE as usize],
-    stream: &[u8],
-    bpos: &mut usize,
+    tail: &mut &[u8],
     s: &mut [u32; LANES],
     dst: &mut [u8],
 ) -> Result<(), RansError> {
-    let mut states = *s;
-    let mut bp = *bpos;
+    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = *s;
+    let mut cur = *tail;
     let mut chunks = dst.chunks_exact_mut(LANES);
     for chunk in chunks.by_ref() {
-        let e0 = lut[(states[0] & PROB_MASK) as usize];
+        let e0 = lut[(s0 & PROB_MASK) as usize];
         chunk[0] = (e0 >> 12) as u8;
-        states[0] = (e0 >> 20) * (states[0] >> PROB_BITS) + (e0 & PROB_MASK);
+        s0 = (e0 >> 20) * (s0 >> PROB_BITS) + (e0 & PROB_MASK);
 
-        let e1 = lut[(states[1] & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
         chunk[1] = (e1 >> 12) as u8;
-        states[1] = (e1 >> 20) * (states[1] >> PROB_BITS) + (e1 & PROB_MASK);
+        s1 = (e1 >> 20) * (s1 >> PROB_BITS) + (e1 & PROB_MASK);
 
-        let e2 = lut[(states[2] & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
         chunk[2] = (e2 >> 12) as u8;
-        states[2] = (e2 >> 20) * (states[2] >> PROB_BITS) + (e2 & PROB_MASK);
+        s2 = (e2 >> 20) * (s2 >> PROB_BITS) + (e2 & PROB_MASK);
 
-        let e3 = lut[(states[3] & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
         chunk[3] = (e3 >> 12) as u8;
-        states[3] = (e3 >> 20) * (states[3] >> PROB_BITS) + (e3 & PROB_MASK);
+        s3 = (e3 >> 20) * (s3 >> PROB_BITS) + (e3 & PROB_MASK);
 
-        let e4 = lut[(states[4] & PROB_MASK) as usize];
+        let e4 = lut[(s4 & PROB_MASK) as usize];
         chunk[4] = (e4 >> 12) as u8;
-        states[4] = (e4 >> 20) * (states[4] >> PROB_BITS) + (e4 & PROB_MASK);
+        s4 = (e4 >> 20) * (s4 >> PROB_BITS) + (e4 & PROB_MASK);
 
-        let e5 = lut[(states[5] & PROB_MASK) as usize];
+        let e5 = lut[(s5 & PROB_MASK) as usize];
         chunk[5] = (e5 >> 12) as u8;
-        states[5] = (e5 >> 20) * (states[5] >> PROB_BITS) + (e5 & PROB_MASK);
+        s5 = (e5 >> 20) * (s5 >> PROB_BITS) + (e5 & PROB_MASK);
 
-        let e6 = lut[(states[6] & PROB_MASK) as usize];
+        let e6 = lut[(s6 & PROB_MASK) as usize];
         chunk[6] = (e6 >> 12) as u8;
-        states[6] = (e6 >> 20) * (states[6] >> PROB_BITS) + (e6 & PROB_MASK);
+        s6 = (e6 >> 20) * (s6 >> PROB_BITS) + (e6 & PROB_MASK);
 
-        let e7 = lut[(states[7] & PROB_MASK) as usize];
+        let e7 = lut[(s7 & PROB_MASK) as usize];
         chunk[7] = (e7 >> 12) as u8;
-        states[7] = (e7 >> 20) * (states[7] >> PROB_BITS) + (e7 & PROB_MASK);
+        s7 = (e7 >> 20) * (s7 >> PROB_BITS) + (e7 & PROB_MASK);
 
-        if let Some(bytes) = stream.get(bp..).and_then(<[u8]>::first_chunk::<16>) {
-            refill_8_branchless(bytes, &mut bp, &mut states);
+        if let Some(win) = cur.first_chunk::<16>() {
+            let mut off = 0usize;
+            if s0 < RANS_L {
+                s0 = (s0 << 16) | u32::from(u16::from_le_bytes([win[0], win[1]]));
+                off = 2;
+            }
+            refill_one_win16(win, &mut off, &mut s1);
+            refill_one_win16(win, &mut off, &mut s2);
+            refill_one_win16(win, &mut off, &mut s3);
+            refill_one_win16(win, &mut off, &mut s4);
+            refill_one_win16(win, &mut off, &mut s5);
+            refill_one_win16(win, &mut off, &mut s6);
+            refill_one_win16(win, &mut off, &mut s7);
+            cur = &cur[off..];
         } else {
-            refill_8_scalar(stream, &mut bp, &mut states)?;
+            refill_scalar_tail(&mut cur, &mut s0)?;
+            refill_scalar_tail(&mut cur, &mut s1)?;
+            refill_scalar_tail(&mut cur, &mut s2)?;
+            refill_scalar_tail(&mut cur, &mut s3)?;
+            refill_scalar_tail(&mut cur, &mut s4)?;
+            refill_scalar_tail(&mut cur, &mut s5)?;
+            refill_scalar_tail(&mut cur, &mut s6)?;
+            refill_scalar_tail(&mut cur, &mut s7)?;
         }
     }
 
+    let mut states = [s0, s1, s2, s3, s4, s5, s6, s7];
     let rem = chunks.into_remainder();
     for (lane, out_byte) in rem.iter_mut().enumerate() {
         let st = &mut states[lane];
         let e = lut[(*st & PROB_MASK) as usize];
         *out_byte = (e >> 12) as u8;
         *st = (e >> 20) * (*st >> PROB_BITS) + (e & PROB_MASK);
-        refill_scalar(stream, &mut bp, st)?;
+        refill_scalar_tail(&mut cur, st)?;
     }
     *s = states;
-    *bpos = bp;
+    *tail = cur;
     Ok(())
 }
 
 fn decode_chunk_dequant_f32(
     lut: &[u32; PROB_SCALE as usize],
     deq_lut: &[f32; 256],
-    stream: &[u8],
-    bpos: &mut usize,
+    tail: &mut &[u8],
     s: &mut [u32; LANES],
     dst: &mut [f32],
 ) -> Result<(), RansError> {
-    let mut states = *s;
-    let mut bp = *bpos;
+    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = *s;
+    let mut cur = *tail;
     let mut chunks = dst.chunks_exact_mut(LANES);
     for chunk in chunks.by_ref() {
-        let e0 = lut[(states[0] & PROB_MASK) as usize];
+        let e0 = lut[(s0 & PROB_MASK) as usize];
         chunk[0] = deq_lut[((e0 >> 12) as u8) as usize];
-        states[0] = (e0 >> 20) * (states[0] >> PROB_BITS) + (e0 & PROB_MASK);
+        s0 = (e0 >> 20) * (s0 >> PROB_BITS) + (e0 & PROB_MASK);
 
-        let e1 = lut[(states[1] & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
         chunk[1] = deq_lut[((e1 >> 12) as u8) as usize];
-        states[1] = (e1 >> 20) * (states[1] >> PROB_BITS) + (e1 & PROB_MASK);
+        s1 = (e1 >> 20) * (s1 >> PROB_BITS) + (e1 & PROB_MASK);
 
-        let e2 = lut[(states[2] & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
         chunk[2] = deq_lut[((e2 >> 12) as u8) as usize];
-        states[2] = (e2 >> 20) * (states[2] >> PROB_BITS) + (e2 & PROB_MASK);
+        s2 = (e2 >> 20) * (s2 >> PROB_BITS) + (e2 & PROB_MASK);
 
-        let e3 = lut[(states[3] & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
         chunk[3] = deq_lut[((e3 >> 12) as u8) as usize];
-        states[3] = (e3 >> 20) * (states[3] >> PROB_BITS) + (e3 & PROB_MASK);
+        s3 = (e3 >> 20) * (s3 >> PROB_BITS) + (e3 & PROB_MASK);
 
-        let e4 = lut[(states[4] & PROB_MASK) as usize];
+        let e4 = lut[(s4 & PROB_MASK) as usize];
         chunk[4] = deq_lut[((e4 >> 12) as u8) as usize];
-        states[4] = (e4 >> 20) * (states[4] >> PROB_BITS) + (e4 & PROB_MASK);
+        s4 = (e4 >> 20) * (s4 >> PROB_BITS) + (e4 & PROB_MASK);
 
-        let e5 = lut[(states[5] & PROB_MASK) as usize];
+        let e5 = lut[(s5 & PROB_MASK) as usize];
         chunk[5] = deq_lut[((e5 >> 12) as u8) as usize];
-        states[5] = (e5 >> 20) * (states[5] >> PROB_BITS) + (e5 & PROB_MASK);
+        s5 = (e5 >> 20) * (s5 >> PROB_BITS) + (e5 & PROB_MASK);
 
-        let e6 = lut[(states[6] & PROB_MASK) as usize];
+        let e6 = lut[(s6 & PROB_MASK) as usize];
         chunk[6] = deq_lut[((e6 >> 12) as u8) as usize];
-        states[6] = (e6 >> 20) * (states[6] >> PROB_BITS) + (e6 & PROB_MASK);
+        s6 = (e6 >> 20) * (s6 >> PROB_BITS) + (e6 & PROB_MASK);
 
-        let e7 = lut[(states[7] & PROB_MASK) as usize];
+        let e7 = lut[(s7 & PROB_MASK) as usize];
         chunk[7] = deq_lut[((e7 >> 12) as u8) as usize];
-        states[7] = (e7 >> 20) * (states[7] >> PROB_BITS) + (e7 & PROB_MASK);
+        s7 = (e7 >> 20) * (s7 >> PROB_BITS) + (e7 & PROB_MASK);
 
-        if let Some(bytes) = stream.get(bp..).and_then(<[u8]>::first_chunk::<16>) {
-            refill_8_branchless(bytes, &mut bp, &mut states);
+        if let Some(win) = cur.first_chunk::<16>() {
+            let mut off = 0usize;
+            if s0 < RANS_L {
+                s0 = (s0 << 16) | u32::from(u16::from_le_bytes([win[0], win[1]]));
+                off = 2;
+            }
+            refill_one_win16(win, &mut off, &mut s1);
+            refill_one_win16(win, &mut off, &mut s2);
+            refill_one_win16(win, &mut off, &mut s3);
+            refill_one_win16(win, &mut off, &mut s4);
+            refill_one_win16(win, &mut off, &mut s5);
+            refill_one_win16(win, &mut off, &mut s6);
+            refill_one_win16(win, &mut off, &mut s7);
+            cur = &cur[off..];
         } else {
-            refill_8_scalar(stream, &mut bp, &mut states)?;
+            refill_scalar_tail(&mut cur, &mut s0)?;
+            refill_scalar_tail(&mut cur, &mut s1)?;
+            refill_scalar_tail(&mut cur, &mut s2)?;
+            refill_scalar_tail(&mut cur, &mut s3)?;
+            refill_scalar_tail(&mut cur, &mut s4)?;
+            refill_scalar_tail(&mut cur, &mut s5)?;
+            refill_scalar_tail(&mut cur, &mut s6)?;
+            refill_scalar_tail(&mut cur, &mut s7)?;
         }
     }
 
+    let mut states = [s0, s1, s2, s3, s4, s5, s6, s7];
     let rem = chunks.into_remainder();
     for (lane, out_f32) in rem.iter_mut().enumerate() {
         let st = &mut states[lane];
         let e = lut[(*st & PROB_MASK) as usize];
         *out_f32 = deq_lut[((e >> 12) as u8) as usize];
         *st = (e >> 20) * (*st >> PROB_BITS) + (e & PROB_MASK);
-        refill_scalar(stream, &mut bp, st)?;
+        refill_scalar_tail(&mut cur, st)?;
     }
     *s = states;
-    *bpos = bp;
+    *tail = cur;
     Ok(())
 }
 
@@ -940,9 +935,9 @@ fn decode_segment_into_slice(
     dst: &mut [u8],
 ) -> Result<(), RansError> {
     let mut s = start_states;
-    let mut bpos = 0usize;
-    decode_chunk_u8(lut, stream, &mut bpos, &mut s, dst)?;
-    if bpos != stream.len() || s != expected_end_states {
+    let mut tail = stream;
+    decode_chunk_u8(lut, &mut tail, &mut s, dst)?;
+    if !tail.is_empty() || s != expected_end_states {
         return Err(RansError::CorruptStream);
     }
     Ok(())
@@ -957,18 +952,18 @@ fn decode_segment_growing(
     out: &mut Vec<u8>,
 ) -> Result<(), RansError> {
     let mut s = start_states;
-    let mut bpos = 0usize;
+    let mut tail = stream;
     let mut done = 0usize;
 
     while done < seg_len {
         let step = (seg_len - done).min(DECODE_CHUNK_CAP);
         let base = out.len();
         out.resize(base + step, 0);
-        decode_chunk_u8(lut, stream, &mut bpos, &mut s, &mut out[base..base + step])?;
+        decode_chunk_u8(lut, &mut tail, &mut s, &mut out[base..base + step])?;
         done += step;
     }
 
-    if bpos != stream.len() || s != expected_end_states {
+    if !tail.is_empty() || s != expected_end_states {
         return Err(RansError::CorruptStream);
     }
     Ok(())
@@ -1191,9 +1186,9 @@ pub fn decode_rans_dequant_f32_into_slice(
             }
             build_decode_lut_into(&scratch.freq, &mut scratch.lut);
             let mut s = scratch.splits[0].1;
-            let mut bpos = 0usize;
-            decode_chunk_dequant_f32(&scratch.lut, deq_lut, stream, &mut bpos, &mut s, out)?;
-            if bpos != stream.len() || s != [RANS_L; LANES] {
+            let mut tail = stream;
+            decode_chunk_dequant_f32(&scratch.lut, deq_lut, &mut tail, &mut s, out)?;
+            if !tail.is_empty() || s != [RANS_L; LANES] {
                 return Err(RansError::CorruptStream);
             }
             Ok(())
@@ -1249,7 +1244,7 @@ pub fn decode_rans_dequant_f32_into(
                 }
                 build_decode_lut_into(&scratch.freq, &mut scratch.lut);
                 let mut s = scratch.splits[0].1;
-                let mut bpos = 0usize;
+                let mut tail = stream;
                 let mut done = 0usize;
                 out.clear();
                 while done < expected_len {
@@ -1259,14 +1254,13 @@ pub fn decode_rans_dequant_f32_into(
                     decode_chunk_dequant_f32(
                         &scratch.lut,
                         deq_lut,
-                        stream,
-                        &mut bpos,
+                        &mut tail,
                         &mut s,
                         &mut out[base..base + step],
                     )?;
                     done += step;
                 }
-                if bpos != stream.len() || s != [RANS_L; LANES] {
+                if !tail.is_empty() || s != [RANS_L; LANES] {
                     return Err(RansError::CorruptStream);
                 }
                 Ok(())
