@@ -7,18 +7,22 @@ SubGridPack (`SGP1`) is a pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_c
 
 ## Crates
 
-- **`sub-gridpack-core`** (`sub_gridpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]` and zero default external dependencies. Implements the `SGP1` v2 container, 3-level STZ hierarchical cubic-spline predictor with reusable zero-allocation per-tile scratch buffers and branchless auto-vectorizable interior kernels, error-bounded uniform quantization with exact NoData bitmask separation, lossless IEEE-754 fallback, temporal `I`/`P` frames, 8-way interleaved Recoil rANS entropy coding, and an opt-in `parallel` (`rayon`) feature for multi-threaded tile execution alongside bit-identical `*_scalar` entry points.
-- **`sub-gridpack-cli`** (`sub-gridpack`): command-line tool (`pack`, `unpack`, `roi`, `info`, `verify`, `measure`) with the `parallel` feature enabled.
-- **`sub-gridpack-ffi`** (`libsub_gridpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`) with the `parallel` feature enabled, `include/sub_gridpack.h`, ELF SONAME `libsub_gridpack.so.0`, and `sub-gridpack.pc` pkg-config metadata.
-- **`sub-gridpack-wasm`** (`sub_gridpack_wasm`): `wasm-bindgen` progressive and ROI encoder/decoder for `wasm32-unknown-unknown` backed by the default `#![no_std]` core (zero `rayon` dependency).
+- **`sub-gridpack-core`** (`sub_gridpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]` and zero default external dependencies. Implements the `SGP1` v3 container, 3-level STZ hierarchical cubic-spline predictor with reusable per-tile `TileScratch` buffers, branchless auto-vectorizable interior kernels, vectorized temporal `P`-frame delta kernels, error-bounded uniform quantization with exact NoData bitmask separation, lossless IEEE-754 fallback, 8-way interleaved Recoil rANS entropy coding, an extensible `TileOps` dispatch seam, and an opt-in `parallel` (`rayon`) feature for multi-threaded tile execution alongside bit-identical `*_scalar` entry points.
+- **`sub-gridpack-cli`** (`sub-gridpack`): command-line tool (`pack`, `unpack`, `roi`, `info`, `verify`, `measure`) with the `parallel` feature enabled and runtime `x86_64` AVX2+FMA+BMI1+BMI2 multiversioning (with automatic portable fallback).
+- **`sub-gridpack-ffi`** (`libsub_gridpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`) with the `parallel` feature enabled, runtime `x86_64` AVX2+FMA+BMI1+BMI2 multiversioning (with automatic portable fallback), `include/sub_gridpack.h`, ELF SONAME `libsub_gridpack.so.0`, and `sub-gridpack.pc` pkg-config metadata.
+- **`sub-gridpack-wasm`** (`sub_gridpack_wasm`): `wasm-bindgen` progressive and ROI encoder/decoder for `wasm32-unknown-unknown` backed by the default `#![no_std]` core (zero `rayon`, zero `unsafe`).
 
 SubGridPack is an original Rust implementation. It does not wrap SZ3, SPERR, ZFP, GDAL, or zstd as the codec.
+
+## Runtime ISA Dispatch (`v0.3.0`)
+
+`sub-gridpack-core` remains strictly `#![no_std]` and `#![forbid(unsafe_code)]`, exporting a safe `TileOps` dispatch trait and `#[inline(always)]` kernel entry points. Standard portable `x86_64` builds of `sub-gridpack-cli` and `sub-gridpack-ffi` perform runtime CPU feature detection (`avx2`, `fma`, `bmi1`, `bmi2`) and automatically dispatch into AVX2+FMA+BMI1+BMI2 specialized tile kernels (without `avx512f`, avoiding short-loop vector-width overhead), falling back transparently to `PortableTileOps` on CPUs without those extensions and on non-`x86_64` architectures (such as `aarch64` and `wasm32`). All dispatch paths—AVX2 vs. portable, parallel vs. scalar, and ROI vs. full-frame—are verified bit-identical.
 
 ## Architecture & Wire Format (`SGP1`)
 
 SubGridPack combines three published techniques in one streaming container:
 
-1. **3-Level STZ Hierarchical Decomposition** ([arXiv:2509.01626](https://arxiv.org/abs/2509.01626)): partitions each macro-tile (`64×64`, `128×128`, or `256×256` cells) into stride-4 (`L1`), stride-2 (`L2`), and stride-1 (`L3`) sub-lattices. `L1` uses 2D Lorenzo prediction; `L2` and `L3` use directional 1D cubic-spline interpolation (`[-1, 9, 9, -1] / 16` interior stencil, quadratic boundary stencil) with per-level error bounds (`0.5×`, `0.75×`, `1.0× eb`) and exact linear quantization with an outlier escape stream guaranteeing `|x - x_hat| <= eb`.
+1. **3-Level STZ Hierarchical Decomposition** ([arXiv:2509.01626](https://arxiv.org/abs/2509.01626)): partitions each macro-tile (`64×64`, `128×128`, or `256×256` cells) into stride-4 (`L1`), stride-2 (`L2`), and stride-1 (`L3`) sub-lattices. `L1` uses 2D Lorenzo prediction quantized at a coarse preview bound (`120× eb`) to keep the `L1` preview prefix compact (`<= 10%`); `L2` refines `L1` points to `0.5× eb` and predicts stride-2 sub-lattices at `0.75× eb`, and `L3` refines to full resolution at `1.0× eb` using directional 1D cubic-spline interpolation (`[-1, 9, 9, -1] / 16` interior stencil, quadratic boundary stencil) with exact linear quantization and an outlier escape stream guaranteeing `|x - x_hat| <= eb` at full resolution.
 2. **Recoil Decoder-Adaptive 8-Way Interleaved rANS** ([arXiv:2306.12141](https://arxiv.org/abs/2306.12141), [arXiv:1402.3392](https://arxiv.org/abs/1402.3392)): encodes quantization residuals with 8-way 16-bit-renormalized branchless interleaved rANS (`LANES = 8`, `PROB_BITS = 12`, `PROB_SCALE = 4096`), pre-subtracted 32-bit decode LUTs, compact state serialization, and lightweight intermediate-state split points at 8-symbol renormalization boundaries so single-threaded WASM and multi-core decoders consume the exact same bitstream without re-encoding.
 3. **NoData Bitmask & Temporal `I`/`P` Frames**: separates invalid/NaN cells into a compressed bitmask so `NoData` cells never pollute spline stencils and round-trip bit-exact. Multi-frame stacks support temporal delta `P`-frames predicted from the reconstructed previous frame so error never drifts beyond `eb`.
 
@@ -29,7 +33,7 @@ All wire integers are little-endian. Maximum raster dimensions are guarded again
 ```text
 Header (64 bytes fixed):
   [0..4]   magic:          "SGP1"
-  [4]      version:        u8 = 2
+  [4]      version:        u8 = 3
   [5]      flags:          u8   // bit0=HAS_NODATA, bit1=ORIGIN_BOTTOM_LEFT, bit2=TIME_SERIES, bit3=LOSSLESS
   [6]      error_mode:     u8   // 0=ABS, 1=REL, 2=LOSSLESS
   [7]      tile_shift:     u8   // tile_size = 1 << tile_shift (6..=8 -> 64, 128, 256)
@@ -134,10 +138,21 @@ sub-gridpack roi dem.sgp -o patch.raw --x 256 --y 256 --width 256 --height 256 -
 sub-gridpack verify dem.sgp --reference dem.raw
 
 # Run deterministic synthetic DEM (scalar + parallel, tile sizes 128 and 256),
-# flood time-series, and Recoil 16-split overhead benchmarks
+# flood time-series, and Recoil 16-split overhead benchmarks (prints active isa_dispatch)
 sub-gridpack measure --quick
 sub-gridpack measure --check-gates
 ```
+
+## Benchmarks (`v0.3.0`)
+
+`sub-gridpack measure --check-gates` benchmarks standard portable release binaries (no custom `RUSTFLAGS`) across deterministic synthetic DEM rasters (`1024×1024` and `2048×2048`, tile sizes `128` and `256`), a 10-frame `512×512` `I`+`P` flood time-series, and Recoil 16-split overhead, printing the active runtime `isa_dispatch` (`x86_64-avx2-fma-bmi2` or `portable`) and enforcing all compression, throughput, ROI speedup, and bit-exactness gates.
+
+Key `v0.3.0` improvements over `v0.2.0`:
+
+- Automatic runtime `x86_64` AVX2+FMA+BMI1+BMI2 multiversioning in portable CLI and C99 FFI binaries (matching manual `x86-64-v3` builds without requiring CPU-specific binaries)
+- Vectorized temporal `P`-frame delta accumulation and subtraction kernels
+- Reusable per-tile `TileScratch` buffers (eliminating per-tile heap reallocations inside hot tile loops), 8-way interleaved Recoil rANS, and bit-identical parallel (`rayon`) + scalar paths
+- Clean `SGP1` format version `3` bump (eliminating silent divergence on P-frame outlier and lossless non-finite predictor edge cases)
 
 ## C99 FFI (`libsub_gridpack`)
 

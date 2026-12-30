@@ -152,13 +152,13 @@ fn cli_pack_info_unpack_roi_verify_roundtrip() {
 
     let info_txt = run_ok(&["info", sgp.to_str().unwrap()]);
     assert!(info_txt.contains("magic SGP1"));
-    assert!(info_txt.contains("version 2"));
+    assert!(info_txt.contains("version 3"));
     assert!(info_txt.contains("dimensions 160x144"));
     assert!(info_txt.contains("has_nodata=true"));
 
     let info_json = run_ok(&["info", sgp.to_str().unwrap(), "--json"]);
     assert!(info_json.contains("\"magic\": \"SGP1\""));
-    assert!(info_json.contains("\"version\": 2"));
+    assert!(info_json.contains("\"version\": 3"));
     assert!(info_json.contains("\"width\": 160"));
     assert!(info_json.contains("\"height\": 144"));
     assert!(info_json.contains("\"origin\": \"top_left\""));
@@ -322,6 +322,11 @@ fn cli_lossless_bottom_left_and_multiframe_series() {
 #[test]
 fn cli_measure_quick_succeeds() {
     let out = run_ok(&["measure", "--quick"]);
+    assert!(
+        out.contains("isa_dispatch: x86_64-avx2-fma-bmi2")
+            || out.contains("isa_dispatch: portable"),
+        "expected isa_dispatch line in measure output:\n{out}"
+    );
     assert!(out.contains("=== measure dem_256x256"));
     assert!(out.contains("=== measure dem_512x512 "));
     assert!(out.contains("=== measure dem_512x512_t256"));

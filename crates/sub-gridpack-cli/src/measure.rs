@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_gridpack_core::rans::{decode_rans_with_workers, encode_rans};
-use sub_gridpack_core::{
-    decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar, encode_grid,
-    encode_grid_scalar, encode_series, encode_series_scalar, DecodeLevel, ErrorBound, GridSpec,
-    Roi,
-};
+use sub_gridpack_core::{DecodeLevel, ErrorBound, GridSpec, Roi};
 
+use crate::dispatch::{
+    active_isa_dispatch, decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar,
+    encode_grid, encode_grid_scalar, encode_series, encode_series_scalar,
+};
 use crate::inspect::inspect_container;
 use crate::synthetic::{
     generate_synthetic_dem, generate_synthetic_flood_series, DEFAULT_NODATA_BITS,
@@ -106,6 +106,7 @@ struct RecoilBenchResult {
 }
 
 pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
+    println!("isa_dispatch: {}", active_isa_dispatch());
     let warmup = if opts.quick { QUICK_WARMUP } else { FULL_WARMUP };
     let rounds = if opts.quick { QUICK_ROUNDS } else { FULL_ROUNDS };
 
@@ -711,6 +712,13 @@ pub fn compute_max_abs_err(
         if !d.is_finite() {
             return Err(format!("non-finite decoded value at cell {idx}"));
         }
+        if let Some(bits) = nodata_bits {
+            if !f32::from_bits(bits).is_nan() && d.to_bits() == bits {
+                return Err(format!(
+                    "valid cell {idx} collided with finite NoData sentinel 0x{bits:08x}"
+                ));
+            }
+        }
         let err = (r - d).abs();
         if err > max_err {
             max_err = err;
@@ -908,4 +916,25 @@ fn time_zstd_cli(zstd: &str, zst_path: &Path, warmup: usize, rounds: usize) -> O
         assert!(status.success(), "zstd decompress failed");
     });
     Some(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_max_abs_err;
+
+    #[test]
+    fn compute_max_abs_err_rejects_finite_nodata_collision() {
+        let sentinel = 0.0f32.to_bits();
+        let reference = [1.92f32, 0.1f32, 0.0f32];
+        let collided = [1.92f32, 0.0f32, 0.0f32];
+        let err = compute_max_abs_err(&reference, &collided, Some(sentinel))
+            .expect_err("valid cell decoded to finite NoData sentinel must fail");
+        assert!(err.contains("finite NoData sentinel"));
+
+        let clean = [1.92f32, 0.1f32, 0.0f32];
+        assert_eq!(
+            compute_max_abs_err(&reference, &clean, Some(sentinel)).unwrap(),
+            0.0
+        );
+    }
 }

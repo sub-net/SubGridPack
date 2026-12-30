@@ -10,8 +10,9 @@ use crate::error::GridError;
 
 /// Four-byte file magic for SubGridPack (`SGP1`).
 pub const MAGIC: [u8; 4] = *b"SGP1";
-/// Supported container version (`2` = 8-way interleaved Recoil rANS).
-pub const VERSION: u8 = 2;
+/// Supported container version (`3` = 8-way interleaved Recoil rANS, canonical lossless XOR,
+/// exact P-frame outlier reconstruction).
+pub const VERSION: u8 = 3;
 /// Fixed header size in bytes.
 pub const HEADER_LEN: usize = 64;
 /// Frame directory entry size in bytes.

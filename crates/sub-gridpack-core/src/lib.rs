@@ -18,16 +18,20 @@ extern crate alloc;
 pub mod bitmask;
 pub mod codec;
 pub mod crc32c;
+pub mod dispatch;
 pub mod error;
 pub mod format;
 pub mod rans;
 pub mod stz;
 
 pub use codec::{
-    decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar, encode_grid,
-    encode_grid_scalar, encode_series, encode_series_scalar, read_header, DecodeLevel,
-    DecodedGrid, ErrorBound, GridSpec, Roi,
+    compute_rel_error_bound, decode_frame, decode_frame_scalar, decode_frame_scalar_with_ops,
+    decode_frame_with_ops, decode_roi, decode_roi_scalar, decode_roi_scalar_with_ops,
+    decode_roi_with_ops, encode_grid, encode_grid_scalar, encode_grid_scalar_with_ops,
+    encode_grid_with_ops, encode_series, encode_series_scalar, encode_series_scalar_with_ops,
+    encode_series_with_ops, read_header, DecodeLevel, DecodedGrid, ErrorBound, GridSpec, Roi,
 };
+pub use dispatch::{PortableTileOps, TileOps};
 pub use error::GridError;
 pub use format::{
     inspect_frame_levels, read_frame_directory, FrameDirEntry, FrameLevelSummary, SgpHeader,

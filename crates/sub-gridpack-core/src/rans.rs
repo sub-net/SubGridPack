@@ -187,6 +187,7 @@ fn normalize_counts(counts: &[u64; 256]) -> [u32; 256] {
 
 /// 4-way unrolled byte histogram avoiding store-to-load forwarding stalls on
 /// skewed streams with repeated symbols.
+#[inline(always)]
 fn histogram_symbols(symbols: &[u8]) -> [u64; 256] {
     let mut c0 = [0u32; 256];
     let mut c1 = [0u32; 256];
@@ -381,6 +382,7 @@ fn encode_one_lane(x: &mut u32, es: EncSym, tmp: &mut [u16; LANES], n: &mut usiz
 ///   input is shorter than `8 * num_splits`).
 /// - `num_splits > 64` returns `Err(RansError::SplitOverflow)`.
 /// - Empty input clears `out` and returns `Ok(())`.
+#[inline(always)]
 pub fn encode_rans_with_scratch(
     symbols: &[u8],
     num_splits: u16,
@@ -455,9 +457,7 @@ pub fn encode_rans_with_scratch(
     let words_rev = &mut scratch.words_rev;
     words_rev.clear();
     let est_words = symbols.len() / 2 + 32;
-    if words_rev.capacity() < est_words {
-        words_rev.reserve(est_words - words_rev.capacity());
-    }
+    words_rev.reserve(est_words);
 
     let mut s0 = RANS_L;
     let mut s1 = RANS_L;
@@ -736,6 +736,7 @@ fn refill_scalar_tail(tail: &mut &[u8], s: &mut u32) -> Result<(), RansError> {
 /// - bits `20..32`: `f` (12 bits)
 /// - bits `12..20`: `sym` (8 bits)
 /// - bits `0..12`:  `slot - cum` (12 bits, pre-subtracted offset)
+#[inline(always)]
 fn build_decode_lut_into(freq: &[u32; 256], lut: &mut [u32; PROB_SCALE as usize]) {
     let mut cum = 0usize;
     for (s, &f) in freq.iter().enumerate() {
@@ -762,6 +763,7 @@ fn refill_one_win16(win: &[u8; 16], off: &mut usize, s: &mut u32) {
     }
 }
 
+#[inline(always)]
 fn decode_chunk_u8(
     lut: &[u32; PROB_SCALE as usize],
     tail: &mut &[u8],
@@ -844,6 +846,7 @@ fn decode_chunk_u8(
     Ok(())
 }
 
+#[inline(always)]
 fn decode_chunk_dequant_f32(
     lut: &[u32; PROB_SCALE as usize],
     deq_lut: &[f32; 256],
@@ -927,6 +930,7 @@ fn decode_chunk_dequant_f32(
     Ok(())
 }
 
+#[inline(always)]
 fn decode_segment_into_slice(
     lut: &[u32; PROB_SCALE as usize],
     stream: &[u8],
@@ -971,6 +975,7 @@ fn decode_segment_growing(
 
 /// Decode a Recoil interleaved rANS stream directly into a caller-provided slice
 /// `out` with zero heap allocations and zero redundant zero-initialization.
+#[inline(always)]
 pub fn decode_rans_into_slice(
     encoded: &[u8],
     out: &mut [u8],
@@ -1151,6 +1156,7 @@ pub fn decode_rans_with_workers_into(
 
 /// Fused rANS decode + `f32` dequantization directly into a caller-provided slice
 /// `out` using a 256-entry `deq_lut`, avoiding an intermediate `u8` pass.
+#[inline(always)]
 pub fn decode_rans_dequant_f32_into_slice(
     encoded: &[u8],
     deq_lut: &[f32; 256],

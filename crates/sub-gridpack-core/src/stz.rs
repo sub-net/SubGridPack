@@ -16,8 +16,8 @@ use crate::bitmask::{decode_bitmask_into, encode_bitmask_with_scratch};
 use crate::error::GridError;
 use crate::format::read_u32_le;
 use crate::rans::{
-    decode_rans_dequant_f32_into_slice, decode_rans_into, decode_rans_into_slice,
-    encode_rans_with_scratch, RansEncScratch, RansScratch,
+    decode_rans_dequant_f32_into_slice, decode_rans_into_slice, encode_rans_with_scratch,
+    RansEncScratch, RansScratch,
 };
 
 /// Quantizer center symbol in primary 8-bit stream (`sym = q + 128`, `q in -127..=126`).
@@ -58,70 +58,75 @@ const STEP_MULT_L2: f32 = 1.90;
 const STEP_MULT_L3: f32 = 1.92;
 
 /// Encoded payloads for one tile's three progressive levels.
-pub(crate) struct EncodedTileLevels {
-    pub l1: Vec<u8>,
-    pub l2: Vec<u8>,
-    pub l3: Vec<u8>,
+pub struct EncodedTileLevels {
+    pub(crate) l1: Vec<u8>,
+    pub(crate) l2: Vec<u8>,
+    pub(crate) l3: Vec<u8>,
 }
 
 /// Reconstructed tile buffers carried across P-frames on encode.
-pub(crate) struct TileReconState {
-    pub l1_coarse: Vec<f32>,
-    pub full: Vec<f32>,
+pub struct TileReconState {
+    pub(crate) l1_coarse: Vec<f32>,
+    pub(crate) full: Vec<f32>,
 }
 
 /// Reusable per-worker scratch buffers eliminating per-tile heap allocations on
 /// both encode and decode.
-pub(crate) struct TileScratch {
-    pub rans_dec: RansScratch,
-    pub rans_enc: RansEncScratch,
-    pub tile_buf: Vec<f32>,
-    pub mask_buf: Vec<u8>,
-    pub l1_prefix: Vec<u8>,
-    pub rans_tmp: Vec<u8>,
-    pub ext_lo: Vec<u8>,
-    pub ext_hi: Vec<u8>,
-    pub ext_lo_enc: Vec<u8>,
-    pub ext_hi_enc: Vec<u8>,
-    pub syms: Vec<u8>,
-    pub ext_q: Vec<i16>,
-    pub outliers: Vec<u32>,
-    pub deq_buf: Vec<f32>,
-    pub outlier_patches: Vec<(u32, f32)>,
-    pub cached_eb_bits: u32,
-    pub lut_l1c: [f32; 256],
-    pub lut_l1f: [f32; 256],
-    pub lut_l2: [f32; 256],
-    pub lut_l3: [f32; 256],
-    pub xor_b0: Vec<u8>,
-    pub xor_b1: Vec<u8>,
-    pub xor_b2: Vec<u8>,
-    pub xor_b3: Vec<u8>,
-    pub a_delta: Vec<f32>,
-    pub a_recon: Vec<f32>,
-    pub b_delta: Vec<f32>,
-    pub b_recon: Vec<f32>,
-    pub l1_coarse_delta: Vec<f32>,
-    pub l1_coarse_recon: Vec<f32>,
-    pub l1_fine_delta: Vec<f32>,
-    pub l1_fine_recon: Vec<f32>,
-    pub l2_delta: Vec<f32>,
-    pub l2_recon: Vec<f32>,
-    pub l3_delta: Vec<f32>,
-    pub l3_recon: Vec<f32>,
-    pub pass_b_buf: Vec<f32>,
-    pub pass_c_buf: Vec<f32>,
-    pub prev_l1_coarse: Vec<f32>,
-    pub prev_recon: Vec<f32>,
+pub struct TileScratch {
+    pub(crate) rans_dec: RansScratch,
+    pub(crate) rans_enc: RansEncScratch,
+    pub(crate) tile_buf: Vec<f32>,
+    pub(crate) mask_buf: Vec<u8>,
+    pub(crate) finite_nd_bits: u32,
+    pub(crate) l1_prefix: Vec<u8>,
+    pub(crate) rans_tmp: Vec<u8>,
+    pub(crate) ext_lo: Vec<u8>,
+    pub(crate) ext_hi: Vec<u8>,
+    pub(crate) ext_lo_enc: Vec<u8>,
+    pub(crate) ext_hi_enc: Vec<u8>,
+    pub(crate) syms: Vec<u8>,
+    pub(crate) ext_q: Vec<i16>,
+    pub(crate) outliers: Vec<u32>,
+    pub(crate) deq_buf: Vec<f32>,
+    pub(crate) outlier_patches: Vec<(u32, f32)>,
+    pub(crate) pframe_delta_patches: Vec<(u32, f32)>,
+    pub(crate) cached_eb_bits: u32,
+    pub(crate) lut_l1c: [f32; 256],
+    pub(crate) lut_l1f: [f32; 256],
+    pub(crate) lut_l2: [f32; 256],
+    pub(crate) lut_l3: [f32; 256],
+    pub(crate) xor_b0: Vec<u8>,
+    pub(crate) xor_b1: Vec<u8>,
+    pub(crate) xor_b2: Vec<u8>,
+    pub(crate) xor_b3: Vec<u8>,
+    pub(crate) a_delta: Vec<f32>,
+    pub(crate) a_recon: Vec<f32>,
+    pub(crate) b_delta: Vec<f32>,
+    pub(crate) b_recon: Vec<f32>,
+    pub(crate) l1_coarse_delta: Vec<f32>,
+    pub(crate) l1_coarse_recon: Vec<f32>,
+    pub(crate) l1_fine_delta: Vec<f32>,
+    pub(crate) l1_fine_recon: Vec<f32>,
+    pub(crate) l2_delta: Vec<f32>,
+    pub(crate) l2_recon: Vec<f32>,
+    pub(crate) l3_delta: Vec<f32>,
+    pub(crate) l3_recon: Vec<f32>,
+    pub(crate) pass_b_buf: Vec<f32>,
+    pub(crate) pass_c_buf: Vec<f32>,
+    pub(crate) prev_l1_coarse: Vec<f32>,
+    pub(crate) prev_recon: Vec<f32>,
 }
 
 impl TileScratch {
-    pub(crate) fn new() -> Self {
+    /// Allocate a fresh reusable per-worker scratch workspace.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             rans_dec: RansScratch::new(),
             rans_enc: RansEncScratch::new(),
             tile_buf: Vec::new(),
             mask_buf: Vec::new(),
+            finite_nd_bits: u32::MAX,
             l1_prefix: Vec::new(),
             rans_tmp: Vec::new(),
             ext_lo: Vec::new(),
@@ -133,6 +138,7 @@ impl TileScratch {
             outliers: Vec::new(),
             deq_buf: Vec::new(),
             outlier_patches: Vec::new(),
+            pframe_delta_patches: Vec::new(),
             cached_eb_bits: u32::MAX,
             lut_l1c: [0.0; 256],
             lut_l1f: [0.0; 256],
@@ -168,8 +174,8 @@ impl TileScratch {
         if self.cached_eb_bits != bits {
             self.cached_eb_bits = bits;
             self.lut_l1c = build_deq_lut(coarse_l1_eb(eb) * STEP_MULT_L1C);
-            self.lut_l1f = build_deq_lut((eb * 0.5) * STEP_MULT_L1F);
-            self.lut_l2 = build_deq_lut((eb * 0.75) * STEP_MULT_L2);
+            self.lut_l1f = build_deq_lut(scale_eb_down(eb, 0.5) * STEP_MULT_L1F);
+            self.lut_l2 = build_deq_lut(scale_eb_down(eb, 0.75) * STEP_MULT_L2);
             self.lut_l3 = build_deq_lut(eb * STEP_MULT_L3);
         }
     }
@@ -201,6 +207,12 @@ impl TileScratch {
                 _ => core::mem::swap(&mut self.prev_recon, &mut self.l3_recon),
             }
         }
+    }
+}
+
+impl Default for TileScratch {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -239,6 +251,36 @@ fn round_f64_to_i32(x: f64) -> i32 {
     }
 }
 
+/// Encode an optional finite `NoData` sentinel bit pattern for hot-path collision checks.
+///
+/// Returns `u32::MAX` (a NaN bit pattern that no finite `f32` ever equals) when `nodata_bits`
+/// is `None` or non-finite, enabling branchless `x_hat.to_bits() != finite_nd_bits` checks.
+#[inline(always)]
+pub(crate) fn encode_finite_nodata_bits(nodata_bits: Option<u32>) -> u32 {
+    match nodata_bits {
+        Some(bits) if f32::from_bits(bits).is_finite() => bits,
+        _ => u32::MAX,
+    }
+}
+
+/// Scale `eb` by `factor` in `f64` and round downward to `f32` so sub-level error bounds
+/// never exceed the exact mathematical product (`f64::from(eb) * factor`).
+#[inline(always)]
+fn scale_eb_down(eb: f32, factor: f64) -> f32 {
+    let exact = f64::from(eb) * factor;
+    if !exact.is_finite() || exact <= 0.0 {
+        return 0.0;
+    }
+    let mut out = exact as f32;
+    if !out.is_finite() {
+        out = f32::MAX;
+    }
+    if f64::from(out) > exact && out > 0.0 {
+        out = f32::from_bits(out.to_bits() - 1);
+    }
+    out
+}
+
 #[inline(always)]
 fn eb_safe_f32(eb: f32) -> f32 {
     // Subtract 4 ULPs from eb so `abs_f32(target - x_hat) <= eb_safe` strictly
@@ -259,7 +301,8 @@ fn split_count_for(len: usize) -> u16 {
     }
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn build_deq_lut(step: f32) -> [f32; 256] {
     let mut lut = [0.0f32; 256];
     for (s, slot) in lut.iter_mut().enumerate() {
@@ -274,6 +317,7 @@ struct QuantAcc<'a> {
     ext_q: &'a mut Vec<i16>,
     outliers: &'a mut Vec<u32>,
     non_zero_acc: i32,
+    finite_nd_bits: u32,
 }
 
 impl<'a> QuantAcc<'a> {
@@ -282,11 +326,10 @@ impl<'a> QuantAcc<'a> {
         ext_q: &'a mut Vec<i16>,
         outliers: &'a mut Vec<u32>,
         expected_cap: usize,
+        finite_nd_bits: u32,
     ) -> Self {
         syms.clear();
-        if syms.capacity() < expected_cap {
-            syms.reserve(expected_cap - syms.capacity());
-        }
+        syms.reserve(expected_cap);
         ext_q.clear();
         outliers.clear();
         Self {
@@ -294,6 +337,7 @@ impl<'a> QuantAcc<'a> {
             ext_q,
             outliers,
             non_zero_acc: 0,
+            finite_nd_bits,
         }
     }
 
@@ -325,7 +369,11 @@ impl<'a> QuantAcc<'a> {
                     (qf - 0.5) as i32
                 };
                 let x_hat = pred + (q as f32) * step;
-                if x_hat.is_finite() && abs_f32(target - x_hat) <= eb_safe {
+                if x_hat.is_finite()
+                    && abs_f32(target - x_hat) <= eb_safe
+                    && (x_hat.to_bits() != self.finite_nd_bits
+                        || target.to_bits() == self.finite_nd_bits)
+                {
                     self.non_zero_acc |= q;
                     self.syms.push((q + SYM_CENTER) as u8);
                     return x_hat;
@@ -333,9 +381,12 @@ impl<'a> QuantAcc<'a> {
             }
         }
         self.push_quant_slow(target, 0.0, pred, eb, step, inv_step_f64)
+            .1
     }
 
     /// General quantizer (P-frames or L1) with hoisted `inv_step_f64`.
+    /// Returns `(delta_hat, recon_hat)` where `recon_hat == target` on exact outliers
+    /// (avoiding catastrophic cancellation in `base + (target - base)` when `|base| >> |target|`).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn push_quant(
@@ -348,7 +399,7 @@ impl<'a> QuantAcc<'a> {
         step: f32,
         inv_step_f32: f32,
         inv_step_f64: f64,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let total_pred = base + pred_delta;
         let diff_f32 = target - total_pred;
         if diff_f32.is_finite() && eb_safe > 0.0 {
@@ -361,10 +412,14 @@ impl<'a> QuantAcc<'a> {
                 };
                 let delta_hat = pred_delta + (q as f32) * step;
                 let x_hat = base + delta_hat;
-                if x_hat.is_finite() && abs_f32(target - x_hat) <= eb_safe {
+                if x_hat.is_finite()
+                    && abs_f32(target - x_hat) <= eb_safe
+                    && (x_hat.to_bits() != self.finite_nd_bits
+                        || target.to_bits() == self.finite_nd_bits)
+                {
                     self.non_zero_acc |= q;
                     self.syms.push((q + SYM_CENTER) as u8);
-                    return delta_hat;
+                    return (delta_hat, x_hat);
                 }
             }
         }
@@ -372,6 +427,7 @@ impl<'a> QuantAcc<'a> {
     }
 
     #[cold]
+    #[inline(never)]
     fn push_quant_slow(
         &mut self,
         target: f32,
@@ -380,28 +436,34 @@ impl<'a> QuantAcc<'a> {
         eb: f32,
         step: f32,
         inv_step_f64: f64,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let total_pred = base + pred_delta;
+        let finite_nd_bits = self.finite_nd_bits;
+        let target_is_nd = target.to_bits() == finite_nd_bits;
         if eb > 0.0 && total_pred.is_finite() {
             let diff = f64::from(target) - f64::from(total_pred);
             let qf = diff * inv_step_f64;
             if abs_f64(qf) < (QUANT_RADIUS as f64) - 0.5 {
                 let q = round_f64_to_i32(qf);
-                let try_q = |cand: i32| -> Option<f32> {
+                let try_q = |cand: i32| -> Option<(f32, f32)> {
                     if cand > -QUANT_RADIUS && cand < QUANT_RADIUS {
                         let delta_hat = pred_delta + (cand as f32) * step;
                         let x_hat = base + delta_hat;
                         let err_f32 = abs_f32(target - x_hat);
                         let err_f64 = abs_f64(f64::from(target) - f64::from(x_hat));
-                        if x_hat.is_finite() && err_f32 <= eb && err_f64 <= f64::from(eb) {
-                            return Some(delta_hat);
+                        if x_hat.is_finite()
+                            && err_f32 <= eb
+                            && err_f64 <= f64::from(eb)
+                            && (x_hat.to_bits() != finite_nd_bits || target_is_nd)
+                        {
+                            return Some((delta_hat, x_hat));
                         }
                     }
                     None
                 };
-                if let Some(d_hat) = try_q(q) {
+                if let Some(pair) = try_q(q) {
                     self.emit_q(q);
-                    return d_hat;
+                    return pair;
                 }
                 let q_alt = if f64::from(base + pred_delta + (q as f32) * step) > f64::from(target)
                 {
@@ -409,21 +471,28 @@ impl<'a> QuantAcc<'a> {
                 } else {
                     q + 1
                 };
-                if let Some(d_hat) = try_q(q_alt) {
+                if let Some(pair) = try_q(q_alt) {
                     self.emit_q(q_alt);
-                    return d_hat;
+                    return pair;
                 }
             }
-        } else if eb == 0.0 && total_pred.is_finite() && abs_f32(target - total_pred) == 0.0 {
-            self.emit_q(0);
-            return pred_delta;
+        } else if eb == 0.0 {
+            let delta_hat = pred_delta + 0.0;
+            let x_hat = base + delta_hat;
+            if x_hat.is_finite()
+                && abs_f32(target - x_hat) == 0.0
+                && (x_hat.to_bits() != finite_nd_bits || target_is_nd)
+            {
+                self.emit_q(0);
+                return (delta_hat, x_hat);
+            }
         }
 
         // Exact IEEE-754 fallback guarantees strict error bound under any FP rounding edge case.
         self.non_zero_acc = 1;
         self.syms.push(SYM_OUTLIER);
         self.outliers.push(target.to_bits());
-        target - base
+        (target - base, target)
     }
 
     #[inline(always)]
@@ -437,6 +506,7 @@ impl<'a> QuantAcc<'a> {
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn write_payload(
         &self,
@@ -482,8 +552,8 @@ impl<'a> QuantAcc<'a> {
             if self.ext_q.len() >= 8 {
                 ext_lo.clear();
                 ext_hi.clear();
-                ext_lo.reserve(self.ext_q.len().saturating_sub(ext_lo.capacity()));
-                ext_hi.reserve(self.ext_q.len().saturating_sub(ext_hi.capacity()));
+                ext_lo.reserve(self.ext_q.len());
+                ext_hi.reserve(self.ext_q.len());
                 for &q in self.ext_q.iter() {
                     let zz = ((q << 1) ^ (q >> 15)) as u16;
                     ext_lo.push(zz as u8);
@@ -524,62 +594,8 @@ impl<'a> QuantAcc<'a> {
     }
 }
 
-/// Zero-allocation quantization side-stream decoder backed by `TileScratch` slices.
-struct QuantStreamDec<'a> {
-    all_zero: bool,
-    syms: &'a [u8],
-    ext_q: &'a [i16],
-    outliers: &'a [u32],
-    sym_idx: usize,
-    ext_idx: usize,
-    out_idx: usize,
-}
-
-impl<'a> QuantStreamDec<'a> {
-    #[inline(always)]
-    fn next_delta(
-        &mut self,
-        base: f32,
-        pred_delta: f32,
-        step: f32,
-        deq_lut: &[f32; 256],
-    ) -> Result<f32, GridError> {
-        if self.all_zero {
-            return Ok(pred_delta);
-        }
-        let s = self.syms[self.sym_idx];
-        self.sym_idx += 1;
-        if s != SYM_OUTLIER && s != SYM_EXT_Q {
-            return Ok(pred_delta + deq_lut[s as usize]);
-        }
-        if s == SYM_EXT_Q {
-            if self.ext_idx >= self.ext_q.len() {
-                return Err(GridError::CorruptTilePayload("ext_q stream underflow"));
-            }
-            let q = i32::from(self.ext_q[self.ext_idx]);
-            self.ext_idx += 1;
-            return Ok(pred_delta + (q as f32) * step);
-        }
-        if self.out_idx >= self.outliers.len() {
-            return Err(GridError::CorruptTilePayload("outlier stream underflow"));
-        }
-        let target = f32::from_bits(self.outliers[self.out_idx]);
-        self.out_idx += 1;
-        Ok(target - base)
-    }
-
-    fn finish(self) -> Result<(), GridError> {
-        if !self.all_zero && self.sym_idx != self.syms.len() {
-            return Err(GridError::CorruptTilePayload("unused symbols"));
-        }
-        if self.ext_idx != self.ext_q.len() || self.out_idx != self.outliers.len() {
-            return Err(GridError::CorruptTilePayload("unused side-stream entries"));
-        }
-        Ok(())
-    }
-}
-
-/// Parse quantization streams into reusable scratch buffers (general path).
+/// Parse quantization streams into reusable scratch buffers (for `ext_q` / `outliers` tiles).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn parse_quant_into_scratch(
     data: &[u8],
@@ -595,14 +611,14 @@ fn parse_quant_into_scratch(
     ext_hi: &mut Vec<u8>,
 ) -> Result<bool, GridError> {
     let all_zero = (flags & SUB_ALL_ZERO_Q) != 0;
-    syms.clear();
     ext_q.clear();
     outliers.clear();
 
     if !all_zero && expected_syms > 0 {
         let sym_len = read_u32_checked(data, cursor)? as usize;
         let sym_slice = read_slice_checked(data, cursor, sym_len)?;
-        decode_rans_into(sym_slice, expected_syms, rans_dec, syms)?;
+        let dst = ensure_u8_len(syms, expected_syms);
+        decode_rans_into_slice(sym_slice, dst, rans_dec)?;
     }
 
     if (flags & SUB_HAS_EXT_Q) != 0 {
@@ -614,7 +630,7 @@ fn parse_quant_into_scratch(
         match mode {
             EXT_MODE_RAW => {
                 let bytes = read_slice_checked(data, cursor, ext_count * 2)?;
-                ext_q.reserve(ext_count.saturating_sub(ext_q.capacity()));
+                ext_q.reserve(ext_count);
                 for chunk in bytes.chunks_exact(2) {
                     ext_q.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                 }
@@ -624,11 +640,11 @@ fn parse_quant_into_scratch(
                 let lo_slice = read_slice_checked(data, cursor, lo_len)?;
                 let hi_len = read_u32_checked(data, cursor)? as usize;
                 let hi_slice = read_slice_checked(data, cursor, hi_len)?;
-                ext_lo.clear();
-                ext_hi.clear();
-                decode_rans_into(lo_slice, ext_count, rans_dec, ext_lo)?;
-                decode_rans_into(hi_slice, ext_count, rans_dec, ext_hi)?;
-                ext_q.reserve(ext_count.saturating_sub(ext_q.capacity()));
+                let lo_dst = ensure_u8_len(ext_lo, ext_count);
+                decode_rans_into_slice(lo_slice, lo_dst, rans_dec)?;
+                let hi_dst = ensure_u8_len(ext_hi, ext_count);
+                decode_rans_into_slice(hi_slice, hi_dst, rans_dec)?;
+                ext_q.reserve(ext_count);
                 for i in 0..ext_count {
                     let zz = u16::from_le_bytes([ext_lo[i], ext_hi[i]]);
                     let q = ((zz >> 1) as i16) ^ -((zz & 1) as i16);
@@ -645,7 +661,7 @@ fn parse_quant_into_scratch(
             return Err(GridError::CorruptTilePayload("outlier count exceeds symbols"));
         }
         let bytes = read_slice_checked(data, cursor, out_count * 4)?;
-        outliers.reserve(out_count.saturating_sub(outliers.capacity()));
+        outliers.reserve(out_count);
         for chunk in bytes.chunks_exact(4) {
             outliers.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
@@ -660,14 +676,15 @@ fn parse_quant_into_scratch(
     Ok(all_zero)
 }
 
-/// Unified I-frame residual parser writing `expected_syms` dequantized residuals into `deq_buf`
+/// Unified residual parser writing `expected_syms` dequantized residuals into `deq_buf`
 /// and recording any sparse exact IEEE-754 outlier replacements `(sym_idx, f32)` into `outlier_patches`.
 ///
 /// - When `!all_zero && !has_ext_q && !has_outliers`: uses fused `decode_rans_dequant_f32_into_slice`
 ///   directly into `deq_buf` with zero intermediate `syms` buffer.
 /// - When `has_ext_q || has_outliers`: decodes `syms` + side-streams into scratch and performs one
-///   tight linear pass filling `deq_buf` and sorted `outlier_patches` so 100% of I-frame tiles
-///   (including tiles with sparse cliff/ridge outliers) stay on the vectorized STZ path.
+///   tight linear pass filling `deq_buf` and sorted `outlier_patches` so 100% of I-frame and P-frame
+///   tiles stay on the vectorized STZ path.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn parse_deq_and_patches_into(
     data: &[u8],
@@ -764,6 +781,17 @@ fn parse_deq_and_patches_into(
     Ok(())
 }
 
+/// Canonicalize non-finite lossless predictors (`±Inf` / arithmetic `NaN`) to `0u32` so
+/// lossless XOR bitstreams never depend on target/ISA-specific arithmetic NaN payloads.
+#[inline(always)]
+fn canonical_pred_bits(pred: f32) -> u32 {
+    if pred.is_finite() {
+        pred.to_bits()
+    } else {
+        0u32
+    }
+}
+
 /// 4-plane XOR residual encoder backed by `TileScratch` vectors.
 struct XorAcc<'a> {
     b0: &'a mut Vec<u8>,
@@ -782,22 +810,21 @@ impl<'a> XorAcc<'a> {
     ) -> Self {
         for b in [&mut *b0, &mut *b1, &mut *b2, &mut *b3] {
             b.clear();
-            if b.capacity() < cap {
-                b.reserve(cap - b.capacity());
-            }
+            b.reserve(cap);
         }
         Self { b0, b1, b2, b3 }
     }
 
     #[inline(always)]
     fn push(&mut self, target: f32, pred: f32) {
-        let xor = target.to_bits() ^ pred.to_bits();
+        let xor = target.to_bits() ^ canonical_pred_bits(pred);
         self.b0.push(xor as u8);
         self.b1.push((xor >> 8) as u8);
         self.b2.push((xor >> 16) as u8);
         self.b3.push((xor >> 24) as u8);
     }
 
+    #[inline(always)]
     fn write_to(
         &self,
         out: &mut Vec<u8>,
@@ -829,10 +856,11 @@ impl<'a> XorDecRef<'a> {
         let i = self.idx;
         self.idx += 1;
         let xor = u32::from_le_bytes([self.b0[i], self.b1[i], self.b2[i], self.b3[i]]);
-        f32::from_bits(pred.to_bits() ^ xor)
+        f32::from_bits(canonical_pred_bits(pred) ^ xor)
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn parse_xor_into_scratch(
     data: &[u8],
@@ -1077,11 +1105,14 @@ fn predict_compact_d(
 // Auto-vectorizable unit-stride I-frame refinement decoder (Pass 1 + fused Pass 2/3)
 // ---------------------------------------------------------------------------
 
-/// High-throughput I-frame refinement kernel reading compact `coarse` (`ceil(w/2) x ceil(h/2)`)
+/// High-throughput refinement kernel reading compact `coarse` (`ceil(w/2) x ceil(h/2)`)
 /// and contiguous pre-dequantized residuals `deq` (`w*h - ceil(w/2)*ceil(h/2)`), writing
 /// the full `w x h` level output into `dst` with zero per-tile allocations, zero aliasing,
 /// zero bounds checks in interior loops, branchless `gx <= gy` blending, and sparse outlier
 /// patching (`patches`, sorted by symbol index offset by `patch_base`).
+///
+/// Used for both I-frame reconstruction and P-frame delta reconstruction.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn decode_refine_iframe_from_coarse_deq(
     coarse: &[f32],
@@ -1374,10 +1405,301 @@ fn decode_refine_iframe_from_coarse_deq(
     }
 }
 
+/// Map a local refinement symbol index (`local in 0..(w*h - ceil(w/2)*ceil(h/2))`) to its `(x, y)`
+/// coordinate within the `w x h` refined grid.
+#[inline(always)]
+fn refine_sym_to_xy(local: usize, b_w: usize, c_w: usize, b_count: usize, d_base: usize) -> (usize, usize) {
+    if local < b_count {
+        let j = local / b_w;
+        let k = local % b_w;
+        (2 * k + 1, 2 * j)
+    } else if local < d_base {
+        let ci = local - b_count;
+        let j = ci / c_w;
+        let i = ci % c_w;
+        (2 * i, 2 * j + 1)
+    } else {
+        let di = local - d_base;
+        let j = di / b_w;
+        let k = di % b_w;
+        (2 * k + 1, 2 * j + 1)
+    }
+}
+
+/// Build P-frame delta outlier patches `(raw_idx, target - base)` into `out_patches`
+/// while preserving exact `(raw_idx, target)` entries in `src_patches`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn build_pframe_delta_patches(
+    src_patches: &[(u32, f32)],
+    out_patches: &mut Vec<(u32, f32)>,
+    patch_base: usize,
+    w: usize,
+    h: usize,
+    prev: &[f32],
+    prev_w: usize,
+    prev_stride: usize,
+) {
+    out_patches.clear();
+    if src_patches.is_empty() {
+        return;
+    }
+    out_patches.reserve(src_patches.len());
+    let c_w = w.div_ceil(2);
+    let c_h = h.div_ceil(2);
+    let b_w = w / 2;
+    let c_h_odd = h / 2;
+    let b_count = b_w * c_h;
+    let d_base = b_count + c_w * c_h_odd;
+    for &(raw_idx, target) in src_patches {
+        let local = (raw_idx as usize) - patch_base;
+        let (x, y) = refine_sym_to_xy(local, b_w, c_w, b_count, d_base);
+        let base = prev[(y * prev_stride) * prev_w + x * prev_stride];
+        out_patches.push((raw_idx, target - base));
+    }
+}
+
+/// Write exact IEEE-754 outlier targets directly into `dst` (avoiding `base + (target - base)`
+/// catastrophic cancellation when `|base| >> |target|`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn apply_outlier_targets(
+    patches: &[(u32, f32)],
+    patch_base: usize,
+    w: usize,
+    h: usize,
+    dst: &mut [f32],
+    dst_w: usize,
+    dst_stride: usize,
+) {
+    if patches.is_empty() {
+        return;
+    }
+    let c_w = w.div_ceil(2);
+    let c_h = h.div_ceil(2);
+    let b_w = w / 2;
+    let c_h_odd = h / 2;
+    let b_count = b_w * c_h;
+    let d_base = b_count + c_w * c_h_odd;
+    for &(raw_idx, target) in patches {
+        let local = (raw_idx as usize) - patch_base;
+        let (x, y) = refine_sym_to_xy(local, b_w, c_w, b_count, d_base);
+        dst[(y * dst_stride) * dst_w + x * dst_stride] = target;
+    }
+}
+
+/// Reconstruct a P-frame level from its decoded `delta` grid and `prev` reference in a
+/// single auto-vectorizable pass, restoring exact even-even `coarse_recon` samples and
+/// exact sparse outlier targets.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_pframe_from_delta(
+    delta: &[f32],
+    prev: &[f32],
+    coarse_recon: &[f32],
+    recon: &mut [f32],
+    w: usize,
+    h: usize,
+    prev_w: usize,
+    prev_stride: usize,
+    target_patches: &[(u32, f32)],
+) {
+    let len = w * h;
+    if prev_stride == 1 && prev_w == w {
+        let p = &prev[..len];
+        let d = &delta[..len];
+        let r = &mut recon[..len];
+        for i in 0..len {
+            r[i] = p[i] + d[i];
+        }
+    } else {
+        for y in 0..h {
+            let prow = &prev[(y * prev_stride) * prev_w..];
+            let drow = &delta[y * w..(y + 1) * w];
+            let rrow = &mut recon[y * w..(y + 1) * w];
+            for x in 0..w {
+                rrow[x] = prow[x * prev_stride] + drow[x];
+            }
+        }
+    }
+    let c_w = w.div_ceil(2);
+    let c_h = h.div_ceil(2);
+    for j in 0..c_h {
+        let crow = &coarse_recon[j * c_w..(j + 1) * c_w];
+        let rrow = &mut recon[(2 * j) * w..(2 * j + 1) * w];
+        for i in 0..c_w {
+            rrow[2 * i] = crow[i];
+        }
+    }
+    apply_outlier_targets(target_patches, 0, w, h, recon, w, 1);
+}
+
 // ---------------------------------------------------------------------------
-// Optimized I-frame lossy refinement encoder (zero closure indirection, unit-stride reads)
+// Vectorized row quantizers & optimized I-frame / P-frame refinement encoders
 // ---------------------------------------------------------------------------
 
+/// Auto-vectorizable I-frame (`base == 0.0`) row quantizer with exact scalar fallback.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn quantize_row_iframe<const WRITE_OUT: bool>(
+    tgts: &[f32],
+    preds: &[f32],
+    out: &mut [f32],
+    n: usize,
+    eb: f32,
+    eb_safe: f32,
+    step: f32,
+    inv_step_f32: f32,
+    inv_step_f64: f64,
+    q: &mut QuantAcc<'_>,
+) {
+    if n <= 128 && eb_safe > 0.0 && inv_step_f32 > 0.0 && inv_step_f32.is_finite() {
+        let mut sym_buf = [0u8; 128];
+        let syms = &mut sym_buf[..n];
+        let t_slice = &tgts[..n];
+        let p_slice = &preds[..n];
+        let finite_nd_bits = q.finite_nd_bits;
+        let mut all_ok = true;
+        let mut nz_acc = 0i32;
+
+        if WRITE_OUT {
+            let o_slice = &mut out[..n];
+            for i in 0..n {
+                let tgt = t_slice[i];
+                let pred = p_slice[i];
+                let diff = tgt - pred;
+                let qf = diff * inv_step_f32;
+                let in_range = abs_f32(qf) < 126.0;
+                let qf_safe = if in_range { qf } else { 0.0 };
+                let bias = if qf_safe >= 0.0 { 0.5f32 } else { -0.5f32 };
+                let qi = (qf_safe + bias) as i32;
+                let x_hat = pred + (qi as f32) * step;
+                let nd_ok = (x_hat.to_bits() != finite_nd_bits) | (tgt.to_bits() == finite_nd_bits);
+                let ok = in_range & (abs_f32(tgt - x_hat) <= eb_safe) & nd_ok;
+                all_ok &= ok;
+                nz_acc |= qi;
+                syms[i] = (qi + SYM_CENTER) as u8;
+                o_slice[i] = x_hat;
+            }
+        } else {
+            for i in 0..n {
+                let tgt = t_slice[i];
+                let pred = p_slice[i];
+                let diff = tgt - pred;
+                let qf = diff * inv_step_f32;
+                let in_range = abs_f32(qf) < 126.0;
+                let qf_safe = if in_range { qf } else { 0.0 };
+                let bias = if qf_safe >= 0.0 { 0.5f32 } else { -0.5f32 };
+                let qi = (qf_safe + bias) as i32;
+                let x_hat = pred + (qi as f32) * step;
+                let nd_ok = (x_hat.to_bits() != finite_nd_bits) | (tgt.to_bits() == finite_nd_bits);
+                let ok = in_range & (abs_f32(tgt - x_hat) <= eb_safe) & nd_ok;
+                all_ok &= ok;
+                nz_acc |= qi;
+                syms[i] = (qi + SYM_CENTER) as u8;
+            }
+        }
+
+        if all_ok {
+            q.non_zero_acc |= nz_acc;
+            q.syms.extend_from_slice(syms);
+            return;
+        }
+    }
+
+    if WRITE_OUT {
+        for i in 0..n {
+            out[i] =
+                q.push_iframe(tgts[i], preds[i], eb, eb_safe, step, inv_step_f32, inv_step_f64);
+        }
+    } else {
+        for i in 0..n {
+            let _ =
+                q.push_iframe(tgts[i], preds[i], eb, eb_safe, step, inv_step_f32, inv_step_f64);
+        }
+    }
+}
+
+/// Auto-vectorizable P-frame row quantizer with exact scalar fallback.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn quantize_row_pframe<const WRITE_DELTA: bool, const WRITE_RECON: bool>(
+    tgts: &[f32],
+    bases: &[f32],
+    preds: &[f32],
+    delta_out: &mut [f32],
+    recon_out: &mut [f32],
+    n: usize,
+    eb: f32,
+    eb_safe: f32,
+    step: f32,
+    inv_step_f32: f32,
+    inv_step_f64: f64,
+    q: &mut QuantAcc<'_>,
+) {
+    if n <= 128 && eb_safe > 0.0 && inv_step_f32 > 0.0 && inv_step_f32.is_finite() {
+        let mut sym_buf = [0u8; 128];
+        let syms = &mut sym_buf[..n];
+        let t_slice = &tgts[..n];
+        let b_slice = &bases[..n];
+        let p_slice = &preds[..n];
+        let finite_nd_bits = q.finite_nd_bits;
+        let mut all_ok = true;
+        let mut nz_acc = 0i32;
+
+        for i in 0..n {
+            let tgt = t_slice[i];
+            let base = b_slice[i];
+            let pred = p_slice[i];
+            let diff = tgt - (base + pred);
+            let qf = diff * inv_step_f32;
+            let in_range = abs_f32(qf) < 126.0;
+            let qf_safe = if in_range { qf } else { 0.0 };
+            let bias = if qf_safe >= 0.0 { 0.5f32 } else { -0.5f32 };
+            let qi = (qf_safe + bias) as i32;
+            let delta_hat = pred + (qi as f32) * step;
+            let x_hat = base + delta_hat;
+            let nd_ok = (x_hat.to_bits() != finite_nd_bits) | (tgt.to_bits() == finite_nd_bits);
+            let ok = in_range & (abs_f32(tgt - x_hat) <= eb_safe) & nd_ok;
+            all_ok &= ok;
+            nz_acc |= qi;
+            syms[i] = (qi + SYM_CENTER) as u8;
+            if WRITE_DELTA {
+                delta_out[i] = delta_hat;
+            }
+            if WRITE_RECON {
+                recon_out[i] = x_hat;
+            }
+        }
+
+        if all_ok {
+            q.non_zero_acc |= nz_acc;
+            q.syms.extend_from_slice(syms);
+            return;
+        }
+    }
+
+    for i in 0..n {
+        let (d_hat, x_hat) = q.push_quant(
+            tgts[i],
+            bases[i],
+            preds[i],
+            eb,
+            eb_safe,
+            step,
+            inv_step_f32,
+            inv_step_f64,
+        );
+        if WRITE_DELTA {
+            delta_out[i] = d_hat;
+        }
+        if WRITE_RECON {
+            recon_out[i] = x_hat;
+        }
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn encode_refine_lossy_iframe(
     coarse: &[f32],
@@ -1407,6 +1729,10 @@ fn encode_refine_lossy_iframe(
     };
     let inv_step_f32 = inv_step_f64 as f32;
 
+    let mut pred_buf = [0.0f32; 128];
+    let mut tgt_buf = [0.0f32; 128];
+    let mut out_buf = [0.0f32; 128];
+
     // Pass 1: B = (odd x, even y)
     for j in 0..c_h {
         let src = &coarse[j * c_w..(j + 1) * c_w];
@@ -1427,7 +1753,7 @@ fn encode_refine_lossy_iframe(
         if c_w >= 4 {
             // Left boundary k = 0 (x = 1)
             let p0 = (3.0 * src[0] + 6.0 * src[1] - src[2]) * 0.125;
-            let v0 = q.push_iframe(
+            b_row[0] = q.push_iframe(
                 tile_filled[tf_off + tile_stride],
                 p0,
                 eb,
@@ -1436,42 +1762,41 @@ fn encode_refine_lossy_iframe(
                 inv_step_f32,
                 inv_step_f64,
             );
-            b_row[0] = v0;
 
-            // Interior k = 1..(c_w - 2)
+            // Interior k = 1..(c_w - 2): vectorized SIMD prediction + quantization
             let n = c_w - 3;
-            let s0 = &src[..n];
-            let s1 = &src[1..n + 1];
-            let s2 = &src[2..n + 2];
-            let s3 = &src[3..n + 3];
-            let bo = &mut b_row[1..1 + n];
-            if tile_stride == 1 {
-                let tf_row = &tile_filled[tf_off..tf_off + w];
+            if n > 0 {
+                let s0 = &src[..n];
+                let s1 = &src[1..n + 1];
+                let s2 = &src[2..n + 2];
+                let s3 = &src[3..n + 3];
+                let preds = &mut pred_buf[..n];
+                let tgts = &mut tgt_buf[..n];
                 for i in 0..n {
-                    let pred = (-s0[i] + 9.0 * s1[i] + 9.0 * s2[i] - s3[i]) * 0.0625;
-                    bo[i] = q.push_iframe(
-                        tf_row[2 * i + 3],
-                        pred,
-                        eb,
-                        eb_safe,
-                        step,
-                        inv_step_f32,
-                        inv_step_f64,
-                    );
+                    preds[i] = (-s0[i] + 9.0 * s1[i] + 9.0 * s2[i] - s3[i]) * 0.0625;
                 }
-            } else {
-                for i in 0..n {
-                    let pred = (-s0[i] + 9.0 * s1[i] + 9.0 * s2[i] - s3[i]) * 0.0625;
-                    bo[i] = q.push_iframe(
-                        tile_filled[tf_off + (2 * i + 3) * tile_stride],
-                        pred,
-                        eb,
-                        eb_safe,
-                        step,
-                        inv_step_f32,
-                        inv_step_f64,
-                    );
+                if tile_stride == 1 {
+                    let tf_row = &tile_filled[tf_off..tf_off + w];
+                    for i in 0..n {
+                        tgts[i] = tf_row[2 * i + 3];
+                    }
+                } else {
+                    for i in 0..n {
+                        tgts[i] = tile_filled[tf_off + (2 * i + 3) * tile_stride];
+                    }
                 }
+                quantize_row_iframe::<true>(
+                    tgts,
+                    preds,
+                    &mut b_row[1..1 + n],
+                    n,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                    q,
+                );
             }
 
             // Right boundary k = c_w - 2
@@ -1527,7 +1852,7 @@ fn encode_refine_lossy_iframe(
         return;
     }
 
-    // Pass 2: C = (even x, odd y) — unit-stride reads from `coarse`
+    // Pass 2: C = (even x, odd y) — unit-stride SIMD reads from `coarse`
     for j in 0..c_h_odd {
         let y = 2 * j + 1;
         let tf_off = (y * tile_stride) * tw;
@@ -1538,36 +1863,33 @@ fn encode_refine_lossy_iframe(
             let r_m1 = &coarse[j * c_w..(j + 1) * c_w];
             let r_p1 = &coarse[(j + 1) * c_w..(j + 2) * c_w];
             let r_p3 = &coarse[(j + 2) * c_w..(j + 3) * c_w];
+            let preds = &mut pred_buf[..c_w];
+            let tgts = &mut tgt_buf[..c_w];
+            for i in 0..c_w {
+                preds[i] = (-r_m3[i] + 9.0 * r_m1[i] + 9.0 * r_p1[i] - r_p3[i]) * 0.0625;
+            }
             if tile_stride == 1 {
                 let tf_row = &tile_filled[tf_off..tf_off + w];
                 for i in 0..c_w {
-                    let pred =
-                        (-r_m3[i] + 9.0 * r_m1[i] + 9.0 * r_p1[i] - r_p3[i]) * 0.0625;
-                    c_row[i] = q.push_iframe(
-                        tf_row[2 * i],
-                        pred,
-                        eb,
-                        eb_safe,
-                        step,
-                        inv_step_f32,
-                        inv_step_f64,
-                    );
+                    tgts[i] = tf_row[2 * i];
                 }
             } else {
                 for i in 0..c_w {
-                    let pred =
-                        (-r_m3[i] + 9.0 * r_m1[i] + 9.0 * r_p1[i] - r_p3[i]) * 0.0625;
-                    c_row[i] = q.push_iframe(
-                        tile_filled[tf_off + (2 * i) * tile_stride],
-                        pred,
-                        eb,
-                        eb_safe,
-                        step,
-                        inv_step_f32,
-                        inv_step_f64,
-                    );
+                    tgts[i] = tile_filled[tf_off + (2 * i) * tile_stride];
                 }
             }
+            quantize_row_iframe::<true>(
+                tgts,
+                preds,
+                c_row,
+                c_w,
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+                q,
+            );
         } else {
             for i in 0..c_w {
                 let pred = predict_compact_col(coarse, c_w, c_h, i, j);
@@ -1595,7 +1917,7 @@ fn encode_refine_lossy_iframe(
         return;
     }
 
-    // Pass 3: D = (odd x, odd y) — reads compact `c_grid` and `b_grid`
+    // Pass 3: D = (odd x, odd y) — branchless SIMD directional prediction + quantization
     for j in 0..c_h_odd {
         let y = 2 * j + 1;
         let tf_off = (y * tile_stride) * tw;
@@ -1627,16 +1949,17 @@ fn encode_refine_lossy_iframe(
 
             // Interior k = 1..(c_w - 2)
             let n = c_w - 3;
-            let c0 = &c_row[..n];
-            let c1 = &c_row[1..n + 1];
-            let c2 = &c_row[2..n + 2];
-            let c3 = &c_row[3..n + 3];
-            let bm3 = &b_m3[1..1 + n];
-            let bm1 = &b_m1[1..1 + n];
-            let bp1 = &b_p1[1..1 + n];
-            let bp3 = &b_p3[1..1 + n];
-            if write_dst {
-                let dst_row = &mut dst[y * w..(y + 1) * w];
+            if n > 0 {
+                let c0 = &c_row[..n];
+                let c1 = &c_row[1..n + 1];
+                let c2 = &c_row[2..n + 2];
+                let c3 = &c_row[3..n + 3];
+                let bm3 = &b_m3[1..1 + n];
+                let bm1 = &b_m1[1..1 + n];
+                let bp1 = &b_p1[1..1 + n];
+                let bp3 = &b_p3[1..1 + n];
+                let preds = &mut pred_buf[..n];
+                let tgts = &mut tgt_buf[..n];
                 for i in 0..n {
                     let r1 = c1[i];
                     let r2 = c2[i];
@@ -1646,58 +1969,48 @@ fn encode_refine_lossy_iframe(
                     let gy = abs_f32(p1 - m1);
                     let px = (-c0[i] + 9.0 * r1 + 9.0 * r2 - c3[i]) * 0.0625;
                     let py = (-bm3[i] + 9.0 * m1 + 9.0 * p1 - bp3[i]) * 0.0625;
-                    let pred = if gx <= gy { px } else { py };
-                    dst_row[2 * i + 3] = q.push_iframe(
-                        tile_filled[tf_off + (2 * i + 3) * tile_stride],
-                        pred,
-                        eb,
-                        eb_safe,
-                        step,
-                        inv_step_f32,
-                        inv_step_f64,
-                    );
+                    preds[i] = if gx <= gy { px } else { py };
                 }
-            } else if tile_stride == 1 {
-                let tf_row = &tile_filled[tf_off..tf_off + w];
-                for i in 0..n {
-                    let r1 = c1[i];
-                    let r2 = c2[i];
-                    let m1 = bm1[i];
-                    let p1 = bp1[i];
-                    let gx = abs_f32(r2 - r1);
-                    let gy = abs_f32(p1 - m1);
-                    let px = (-c0[i] + 9.0 * r1 + 9.0 * r2 - c3[i]) * 0.0625;
-                    let py = (-bm3[i] + 9.0 * m1 + 9.0 * p1 - bp3[i]) * 0.0625;
-                    let pred = if gx <= gy { px } else { py };
-                    let _ = q.push_iframe(
-                        tf_row[2 * i + 3],
-                        pred,
-                        eb,
-                        eb_safe,
-                        step,
-                        inv_step_f32,
-                        inv_step_f64,
-                    );
+                if tile_stride == 1 {
+                    let tf_row = &tile_filled[tf_off..tf_off + w];
+                    for i in 0..n {
+                        tgts[i] = tf_row[2 * i + 3];
+                    }
+                } else {
+                    for i in 0..n {
+                        tgts[i] = tile_filled[tf_off + (2 * i + 3) * tile_stride];
+                    }
                 }
-            } else {
-                for i in 0..n {
-                    let r1 = c1[i];
-                    let r2 = c2[i];
-                    let m1 = bm1[i];
-                    let p1 = bp1[i];
-                    let gx = abs_f32(r2 - r1);
-                    let gy = abs_f32(p1 - m1);
-                    let px = (-c0[i] + 9.0 * r1 + 9.0 * r2 - c3[i]) * 0.0625;
-                    let py = (-bm3[i] + 9.0 * m1 + 9.0 * p1 - bp3[i]) * 0.0625;
-                    let pred = if gx <= gy { px } else { py };
-                    let _ = q.push_iframe(
-                        tile_filled[tf_off + (2 * i + 3) * tile_stride],
-                        pred,
+                if write_dst {
+                    let d_out = &mut out_buf[..n];
+                    quantize_row_iframe::<true>(
+                        tgts,
+                        preds,
+                        d_out,
+                        n,
                         eb,
                         eb_safe,
                         step,
                         inv_step_f32,
                         inv_step_f64,
+                        q,
+                    );
+                    let dst_row = &mut dst[y * w..(y + 1) * w];
+                    for i in 0..n {
+                        dst_row[2 * i + 3] = d_out[i];
+                    }
+                } else {
+                    quantize_row_iframe::<false>(
+                        tgts,
+                        preds,
+                        &mut [],
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
                     );
                 }
             }
@@ -1757,13 +2070,572 @@ fn encode_refine_lossy_iframe(
     }
 }
 
+/// Compact unit-stride P-frame refinement encoder using SIMD row prediction and quantization.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn encode_refine_lossy_pframe_compact(
+    coarse_delta: &[f32],
+    coarse_recon: &[f32],
+    tile_filled: &[f32],
+    tw: usize,
+    t_stride: usize,
+    prev: &[f32],
+    prev_w: usize,
+    p_stride: usize,
+    w: usize,
+    h: usize,
+    eb: f32,
+    step: f32,
+    write_delta: bool,
+    delta_dst: &mut [f32],
+    write_recon: bool,
+    recon_dst: &mut [f32],
+    b_grid: &mut [f32],
+    c_grid: &mut [f32],
+    q: &mut QuantAcc<'_>,
+) {
+    let c_w = w.div_ceil(2);
+    let c_h = h.div_ceil(2);
+    let b_w = w / 2;
+    let c_h_odd = h / 2;
+
+    let eb_safe = eb_safe_f32(eb);
+    let inv_step_f64 = if step > 0.0 && step.is_finite() {
+        1.0 / f64::from(step)
+    } else {
+        0.0
+    };
+    let inv_step_f32 = inv_step_f64 as f32;
+
+    let mut pred_buf = [0.0f32; 128];
+    let mut tgt_buf = [0.0f32; 128];
+    let mut base_buf = [0.0f32; 128];
+    let mut out_buf = [0.0f32; 128];
+    let mut recon_buf = [0.0f32; 128];
+
+    // Pass 1: B = (odd x, even y)
+    for j in 0..c_h {
+        let src = &coarse_delta[j * c_w..(j + 1) * c_w];
+        let tf_off = (2 * j * t_stride) * tw;
+        let pr_off = (2 * j * p_stride) * prev_w;
+
+        if write_delta {
+            let d_row = &mut delta_dst[(2 * j) * w..(2 * j + 1) * w];
+            for (i, &val) in src.iter().enumerate() {
+                d_row[2 * i] = val;
+            }
+        }
+        if write_recon {
+            let cr = &coarse_recon[j * c_w..(j + 1) * c_w];
+            let r_row = &mut recon_dst[(2 * j) * w..(2 * j + 1) * w];
+            for (i, &val) in cr.iter().enumerate() {
+                r_row[2 * i] = val;
+            }
+        }
+
+        if b_w == 0 {
+            continue;
+        }
+        let b_row = &mut b_grid[j * b_w..(j + 1) * b_w];
+
+        if c_w >= 4 {
+            // Left boundary k = 0 (x = 1)
+            let p0 = (3.0 * src[0] + 6.0 * src[1] - src[2]) * 0.125;
+            let (d0, r0) = q.push_quant(
+                tile_filled[tf_off + t_stride],
+                prev[pr_off + p_stride],
+                p0,
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+            );
+            b_row[0] = d0;
+            if write_recon {
+                recon_dst[(2 * j) * w + 1] = r0;
+            }
+
+            // Interior k = 1..(c_w - 2)
+            let n = c_w - 3;
+            if n > 0 {
+                let s0 = &src[..n];
+                let s1 = &src[1..n + 1];
+                let s2 = &src[2..n + 2];
+                let s3 = &src[3..n + 3];
+                let preds = &mut pred_buf[..n];
+                let tgts = &mut tgt_buf[..n];
+                let bases = &mut base_buf[..n];
+                for i in 0..n {
+                    preds[i] = (-s0[i] + 9.0 * s1[i] + 9.0 * s2[i] - s3[i]) * 0.0625;
+                }
+                if t_stride == 1 {
+                    let tf_row = &tile_filled[tf_off..tf_off + w];
+                    for i in 0..n {
+                        tgts[i] = tf_row[2 * i + 3];
+                    }
+                } else {
+                    for i in 0..n {
+                        tgts[i] = tile_filled[tf_off + (2 * i + 3) * t_stride];
+                    }
+                }
+                if p_stride == 1 {
+                    let pr_row = &prev[pr_off..pr_off + w];
+                    for i in 0..n {
+                        bases[i] = pr_row[2 * i + 3];
+                    }
+                } else {
+                    for i in 0..n {
+                        bases[i] = prev[pr_off + (2 * i + 3) * p_stride];
+                    }
+                }
+                if write_recon {
+                    let r_mid = &mut recon_buf[..n];
+                    quantize_row_pframe::<true, true>(
+                        tgts,
+                        bases,
+                        preds,
+                        &mut b_row[1..1 + n],
+                        r_mid,
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
+                    );
+                    let r_row = &mut recon_dst[(2 * j) * w..(2 * j + 1) * w];
+                    for i in 0..n {
+                        r_row[2 * i + 3] = r_mid[i];
+                    }
+                } else {
+                    quantize_row_pframe::<true, false>(
+                        tgts,
+                        bases,
+                        preds,
+                        &mut b_row[1..1 + n],
+                        &mut [],
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
+                    );
+                }
+            }
+
+            // Right boundary k = c_w - 2
+            let kr = c_w - 2;
+            let pr = (-src[kr - 1] + 6.0 * src[kr] + 3.0 * src[kr + 1]) * 0.125;
+            let (dr, rr) = q.push_quant(
+                tile_filled[tf_off + (2 * kr + 1) * t_stride],
+                prev[pr_off + (2 * kr + 1) * p_stride],
+                pr,
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+            );
+            b_row[kr] = dr;
+            if write_recon {
+                recon_dst[(2 * j) * w + 2 * kr + 1] = rr;
+            }
+
+            if (w & 1) == 0 {
+                let kl = c_w - 1;
+                let pl = (3.0 * src[kl - 2] - 10.0 * src[kl - 1] + 15.0 * src[kl]) * 0.125;
+                let (dl, rl) = q.push_quant(
+                    tile_filled[tf_off + (2 * kl + 1) * t_stride],
+                    prev[pr_off + (2 * kl + 1) * p_stride],
+                    pl,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                );
+                b_row[kl] = dl;
+                if write_recon {
+                    recon_dst[(2 * j) * w + w - 1] = rl;
+                }
+            }
+        } else {
+            for k in 0..b_w {
+                let pred = predict_compact_row(src, k);
+                let (d_hat, r_hat) = q.push_quant(
+                    tile_filled[tf_off + (2 * k + 1) * t_stride],
+                    prev[pr_off + (2 * k + 1) * p_stride],
+                    pred,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                );
+                b_row[k] = d_hat;
+                if write_recon {
+                    recon_dst[(2 * j) * w + 2 * k + 1] = r_hat;
+                }
+            }
+        }
+
+        if write_delta {
+            let d_row = &mut delta_dst[(2 * j) * w..(2 * j + 1) * w];
+            for (k, &v) in b_row.iter().enumerate() {
+                d_row[2 * k + 1] = v;
+            }
+        }
+    }
+
+    if c_h_odd == 0 {
+        return;
+    }
+
+    // Pass 2: C = (even x, odd y)
+    for j in 0..c_h_odd {
+        let y = 2 * j + 1;
+        let tf_off = (y * t_stride) * tw;
+        let pr_off = (y * p_stride) * prev_w;
+        let c_row = &mut c_grid[j * c_w..(j + 1) * c_w];
+
+        if j + 1 < c_h && j >= 1 && j + 2 < c_h {
+            let r_m3 = &coarse_delta[(j - 1) * c_w..j * c_w];
+            let r_m1 = &coarse_delta[j * c_w..(j + 1) * c_w];
+            let r_p1 = &coarse_delta[(j + 1) * c_w..(j + 2) * c_w];
+            let r_p3 = &coarse_delta[(j + 2) * c_w..(j + 3) * c_w];
+            let preds = &mut pred_buf[..c_w];
+            let tgts = &mut tgt_buf[..c_w];
+            let bases = &mut base_buf[..c_w];
+            for i in 0..c_w {
+                preds[i] = (-r_m3[i] + 9.0 * r_m1[i] + 9.0 * r_p1[i] - r_p3[i]) * 0.0625;
+            }
+            if t_stride == 1 {
+                let tf_row = &tile_filled[tf_off..tf_off + w];
+                for i in 0..c_w {
+                    tgts[i] = tf_row[2 * i];
+                }
+            } else {
+                for i in 0..c_w {
+                    tgts[i] = tile_filled[tf_off + (2 * i) * t_stride];
+                }
+            }
+            if p_stride == 1 {
+                let pr_row = &prev[pr_off..pr_off + w];
+                for i in 0..c_w {
+                    bases[i] = pr_row[2 * i];
+                }
+            } else {
+                for i in 0..c_w {
+                    bases[i] = prev[pr_off + (2 * i) * p_stride];
+                }
+            }
+            if write_recon {
+                let r_mid = &mut recon_buf[..c_w];
+                quantize_row_pframe::<true, true>(
+                    tgts,
+                    bases,
+                    preds,
+                    c_row,
+                    r_mid,
+                    c_w,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                    q,
+                );
+                let r_row = &mut recon_dst[y * w..(y + 1) * w];
+                for i in 0..c_w {
+                    r_row[2 * i] = r_mid[i];
+                }
+            } else {
+                quantize_row_pframe::<true, false>(
+                    tgts,
+                    bases,
+                    preds,
+                    c_row,
+                    &mut [],
+                    c_w,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                    q,
+                );
+            }
+        } else {
+            for i in 0..c_w {
+                let pred = predict_compact_col(coarse_delta, c_w, c_h, i, j);
+                let (d_hat, r_hat) = q.push_quant(
+                    tile_filled[tf_off + (2 * i) * t_stride],
+                    prev[pr_off + (2 * i) * p_stride],
+                    pred,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                );
+                c_row[i] = d_hat;
+                if write_recon {
+                    recon_dst[y * w + 2 * i] = r_hat;
+                }
+            }
+        }
+
+        if write_delta {
+            let d_row = &mut delta_dst[y * w..(y + 1) * w];
+            for (i, &v) in c_row.iter().enumerate() {
+                d_row[2 * i] = v;
+            }
+        }
+    }
+
+    if b_w == 0 {
+        return;
+    }
+
+    // Pass 3: D = (odd x, odd y)
+    for j in 0..c_h_odd {
+        let y = 2 * j + 1;
+        let tf_off = (y * t_stride) * tw;
+        let pr_off = (y * p_stride) * prev_w;
+        let c_row = &c_grid[j * c_w..(j + 1) * c_w];
+
+        if j >= 1 && j + 2 < c_h && c_w >= 4 {
+            let b_m3 = &b_grid[(j - 1) * b_w..j * b_w];
+            let b_m1 = &b_grid[j * b_w..(j + 1) * b_w];
+            let b_p1 = &b_grid[(j + 1) * b_w..(j + 2) * b_w];
+            let b_p3 = &b_grid[(j + 2) * b_w..(j + 3) * b_w];
+
+            // k = 0
+            let gx0 = abs_f32(c_row[1] - c_row[0]);
+            let gy0 = abs_f32(b_p1[0] - b_m1[0]);
+            let px0 = (3.0 * c_row[0] + 6.0 * c_row[1] - c_row[2]) * 0.125;
+            let py0 = (-b_m3[0] + 9.0 * b_m1[0] + 9.0 * b_p1[0] - b_p3[0]) * 0.0625;
+            let (d0, r0) = q.push_quant(
+                tile_filled[tf_off + t_stride],
+                prev[pr_off + p_stride],
+                if gx0 <= gy0 { px0 } else { py0 },
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+            );
+            if write_delta {
+                delta_dst[y * w + 1] = d0;
+            }
+            if write_recon {
+                recon_dst[y * w + 1] = r0;
+            }
+
+            // Interior k = 1..(c_w - 2)
+            let n = c_w - 3;
+            if n > 0 {
+                let c0 = &c_row[..n];
+                let c1 = &c_row[1..n + 1];
+                let c2 = &c_row[2..n + 2];
+                let c3 = &c_row[3..n + 3];
+                let bm3 = &b_m3[1..1 + n];
+                let bm1 = &b_m1[1..1 + n];
+                let bp1 = &b_p1[1..1 + n];
+                let bp3 = &b_p3[1..1 + n];
+                let preds = &mut pred_buf[..n];
+                let tgts = &mut tgt_buf[..n];
+                let bases = &mut base_buf[..n];
+                for i in 0..n {
+                    let r1 = c1[i];
+                    let r2 = c2[i];
+                    let m1 = bm1[i];
+                    let p1 = bp1[i];
+                    let gx = abs_f32(r2 - r1);
+                    let gy = abs_f32(p1 - m1);
+                    let px = (-c0[i] + 9.0 * r1 + 9.0 * r2 - c3[i]) * 0.0625;
+                    let py = (-bm3[i] + 9.0 * m1 + 9.0 * p1 - bp3[i]) * 0.0625;
+                    preds[i] = if gx <= gy { px } else { py };
+                }
+                if t_stride == 1 {
+                    let tf_row = &tile_filled[tf_off..tf_off + w];
+                    for i in 0..n {
+                        tgts[i] = tf_row[2 * i + 3];
+                    }
+                } else {
+                    for i in 0..n {
+                        tgts[i] = tile_filled[tf_off + (2 * i + 3) * t_stride];
+                    }
+                }
+                if p_stride == 1 {
+                    let pr_row = &prev[pr_off..pr_off + w];
+                    for i in 0..n {
+                        bases[i] = pr_row[2 * i + 3];
+                    }
+                } else {
+                    for i in 0..n {
+                        bases[i] = prev[pr_off + (2 * i + 3) * p_stride];
+                    }
+                }
+                if write_delta && write_recon {
+                    let d_out = &mut out_buf[..n];
+                    let r_out = &mut recon_buf[..n];
+                    quantize_row_pframe::<true, true>(
+                        tgts,
+                        bases,
+                        preds,
+                        d_out,
+                        r_out,
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
+                    );
+                    let d_row = &mut delta_dst[y * w..(y + 1) * w];
+                    let r_row = &mut recon_dst[y * w..(y + 1) * w];
+                    for i in 0..n {
+                        d_row[2 * i + 3] = d_out[i];
+                        r_row[2 * i + 3] = r_out[i];
+                    }
+                } else if write_delta {
+                    let d_out = &mut out_buf[..n];
+                    quantize_row_pframe::<true, false>(
+                        tgts,
+                        bases,
+                        preds,
+                        d_out,
+                        &mut [],
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
+                    );
+                    let d_row = &mut delta_dst[y * w..(y + 1) * w];
+                    for i in 0..n {
+                        d_row[2 * i + 3] = d_out[i];
+                    }
+                } else if write_recon {
+                    let r_out = &mut recon_buf[..n];
+                    quantize_row_pframe::<false, true>(
+                        tgts,
+                        bases,
+                        preds,
+                        &mut [],
+                        r_out,
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
+                    );
+                    let r_row = &mut recon_dst[y * w..(y + 1) * w];
+                    for i in 0..n {
+                        r_row[2 * i + 3] = r_out[i];
+                    }
+                } else {
+                    quantize_row_pframe::<false, false>(
+                        tgts,
+                        bases,
+                        preds,
+                        &mut [],
+                        &mut [],
+                        n,
+                        eb,
+                        eb_safe,
+                        step,
+                        inv_step_f32,
+                        inv_step_f64,
+                        q,
+                    );
+                }
+            }
+
+            // Right boundary k = c_w - 2
+            let kr = c_w - 2;
+            let gxr = abs_f32(c_row[kr + 1] - c_row[kr]);
+            let gyr = abs_f32(b_p1[kr] - b_m1[kr]);
+            let pxr = (-c_row[kr - 1] + 6.0 * c_row[kr] + 3.0 * c_row[kr + 1]) * 0.125;
+            let pyr = (-b_m3[kr] + 9.0 * b_m1[kr] + 9.0 * b_p1[kr] - b_p3[kr]) * 0.0625;
+            let (dr, rr) = q.push_quant(
+                tile_filled[tf_off + (2 * kr + 1) * t_stride],
+                prev[pr_off + (2 * kr + 1) * p_stride],
+                if gxr <= gyr { pxr } else { pyr },
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+            );
+            if write_delta {
+                delta_dst[y * w + 2 * kr + 1] = dr;
+            }
+            if write_recon {
+                recon_dst[y * w + 2 * kr + 1] = rr;
+            }
+
+            if (w & 1) == 0 {
+                let kl = c_w - 1;
+                let pyl = (-b_m3[kl] + 9.0 * b_m1[kl] + 9.0 * b_p1[kl] - b_p3[kl]) * 0.0625;
+                let (dl, rl) = q.push_quant(
+                    tile_filled[tf_off + (2 * kl + 1) * t_stride],
+                    prev[pr_off + (2 * kl + 1) * p_stride],
+                    pyl,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                );
+                if write_delta {
+                    delta_dst[y * w + w - 1] = dl;
+                }
+                if write_recon {
+                    recon_dst[y * w + w - 1] = rl;
+                }
+            }
+        } else {
+            for k in 0..b_w {
+                let pred = predict_compact_d(c_row, b_grid, b_w, c_h, k, j);
+                let (d_hat, r_hat) = q.push_quant(
+                    tile_filled[tf_off + (2 * k + 1) * t_stride],
+                    prev[pr_off + (2 * k + 1) * p_stride],
+                    pred,
+                    eb,
+                    eb_safe,
+                    step,
+                    inv_step_f32,
+                    inv_step_f64,
+                );
+                if write_delta {
+                    delta_dst[y * w + 2 * k + 1] = d_hat;
+                }
+                if write_recon {
+                    recon_dst[y * w + 2 * k + 1] = r_hat;
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lossy tile encoder & progressive decoder (zero per-tile heap allocations)
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
 fn coarse_l1_eb(eb: f32) -> f32 {
-    let scaled = eb * L1_COARSE_MULT;
+    let scaled = scale_eb_down(eb, f64::from(L1_COARSE_MULT));
     if scaled.is_finite() && (2.0 * scaled).is_finite() {
         scaled
     } else {
@@ -1773,6 +2645,7 @@ fn coarse_l1_eb(eb: f32) -> f32 {
 
 /// Encode one lossy tile (`tw x th`, already staged in `scratch.tile_buf[..tw*th]`)
 /// into L1, L2, L3 byte payloads using reusable `TileScratch`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_tile_lossy_with_scratch(
     prev_state: Option<&TileReconState>,
@@ -1784,6 +2657,9 @@ pub(crate) fn encode_tile_lossy_with_scratch(
     need_recon_state: bool,
     scratch: &mut TileScratch,
 ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+    if tw == 0 || th == 0 || tw > 256 || th > 256 {
+        return Err(GridError::InvalidTileSize(tw.max(th) as u32));
+    }
     let l1_w = tw.div_ceil(4);
     let l1_h = th.div_ceil(4);
     let l2_w = tw.div_ceil(2);
@@ -1792,14 +2668,30 @@ pub(crate) fn encode_tile_lossy_with_scratch(
     let l2_len = l2_w * l2_h;
     let l3_len = tw * th;
 
+    if scratch.tile_buf.len() < l3_len {
+        return Err(GridError::InputLengthMismatch {
+            expected: l3_len,
+            actual: scratch.tile_buf.len(),
+        });
+    }
+    if has_mask && scratch.mask_buf.len() < l3_len.div_ceil(8) {
+        return Err(GridError::CorruptTilePayload("tile mask buffer too small"));
+    }
+    if let Some(prev) = prev_state {
+        if prev.l1_coarse.len() < l1_len || prev.full.len() < l3_len {
+            return Err(GridError::CorruptTilePayload("prev tile state mismatch"));
+        }
+    }
+
     let eb_l1_coarse = coarse_l1_eb(eb);
-    let eb_l1_fine = eb * 0.5;
-    let eb_l2 = eb * 0.75;
+    let eb_l1_fine = scale_eb_down(eb, 0.5);
+    let eb_l2 = scale_eb_down(eb, 0.75);
     let eb_l3 = eb;
     let step_l1_coarse = eb_l1_coarse * STEP_MULT_L1C;
     let step_l1_fine = eb_l1_fine * STEP_MULT_L1F;
     let step_l2 = eb_l2 * STEP_MULT_L2;
     let step_l3 = eb_l3 * STEP_MULT_L3;
+    let finite_nd_bits = scratch.finite_nd_bits;
 
     let prev_l1_coarse = prev_state.map(|s| s.l1_coarse.as_slice());
     let prev_full = prev_state.map(|s| s.full.as_slice());
@@ -1818,6 +2710,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
             &mut scratch.ext_q,
             &mut scratch.outliers,
             l1_sym_count,
+            finite_nd_bits,
         );
         if is_iframe {
             encode_l1_hierarchy_lossy_iframe(
@@ -1850,6 +2743,8 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 ensure_f32_len(&mut scratch.b_recon, l1_w.div_ceil(2) * l1_h.div_ceil(2)),
                 l1_coarse_delta,
                 l1_coarse_recon,
+                ensure_f32_len(&mut scratch.pass_b_buf, (l1_w / 2) * l1_h.div_ceil(2)),
+                ensure_f32_len(&mut scratch.pass_c_buf, l1_w.div_ceil(2) * (l1_h / 2)),
                 &mut q_l1,
             );
         }
@@ -1910,6 +2805,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
             &mut scratch.ext_q,
             &mut scratch.outliers,
             l1_sym_count,
+            finite_nd_bits,
         );
         if is_iframe {
             for j in 0..l1_h {
@@ -1922,7 +2818,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                     let fidx = fy * tw + i * 4;
                     let target = tile_filled[fidx];
                     let coarse = l1_coarse_recon[idx];
-                    let ref_delta = q_l1_ref.push_quant(
+                    let (_ref_delta, fine) = q_l1_ref.push_quant(
                         target,
                         coarse,
                         0.0,
@@ -1932,7 +2828,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                         inv_l1f_f32,
                         inv_l1f_f64,
                     );
-                    l1_fine_recon[idx] = coarse + ref_delta;
+                    l1_fine_recon[idx] = fine;
                 }
             }
         } else {
@@ -1949,7 +2845,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                     let fidx = fy * tw + i * 4;
                     let target = tile_filled[fidx];
                     let coarse = l1_coarse_recon[idx];
-                    let ref_delta = q_l1_ref.push_quant(
+                    let (_ref_delta, fine) = q_l1_ref.push_quant(
                         target,
                         coarse,
                         0.0,
@@ -1959,7 +2855,6 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                         inv_l1f_f32,
                         inv_l1f_f64,
                     );
-                    let fine = coarse + ref_delta;
                     l1_fine_recon[idx] = fine;
                     l1_fine_delta[idx] = fine - p_full[fidx];
                 }
@@ -1984,6 +2879,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                     &mut scratch.ext_q,
                     &mut scratch.outliers,
                     l2_count,
+                    finite_nd_bits,
                 );
                 let l2_recon = ensure_f32_len(&mut scratch.l2_recon, l2_len);
                 if is_iframe {
@@ -2007,25 +2903,27 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 } else {
                     let p_full = prev_full.unwrap();
                     let l2_delta = ensure_f32_len(&mut scratch.l2_delta, l2_len);
-                    let l1_fine_delta = &scratch.l1_fine_delta[..l1_len];
-                    let l1_fine_recon = &scratch.l1_fine_recon[..l1_len];
-                    for j in 0..l1_h {
-                        for i in 0..l1_w {
-                            l2_delta[(j * 2) * l2_w + (i * 2)] = l1_fine_delta[j * l1_w + i];
-                            l2_recon[(j * 2) * l2_w + (i * 2)] = l1_fine_recon[j * l1_w + i];
-                        }
-                    }
-                    encode_refine_lossy_pframe(
-                        l2_delta,
-                        l2_recon,
-                        l2_w,
-                        l2_h,
+                    let b_grid = ensure_f32_len(&mut scratch.pass_b_buf, (l2_w / 2) * l1_h);
+                    let c_grid = ensure_f32_len(&mut scratch.pass_c_buf, l1_w * (l2_h / 2));
+                    encode_refine_lossy_pframe_compact(
+                        &scratch.l1_fine_delta[..l1_len],
+                        &scratch.l1_fine_recon[..l1_len],
                         tile_filled,
+                        tw,
+                        2,
                         p_full,
                         tw,
                         2,
+                        l2_w,
+                        l2_h,
                         eb_l2,
                         step_l2,
+                        true,
+                        l2_delta,
+                        need_recon_state,
+                        l2_recon,
+                        b_grid,
+                        c_grid,
                         &mut q_l2,
                     );
                 }
@@ -2069,6 +2967,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 &mut scratch.ext_q,
                 &mut scratch.outliers,
                 l3_count,
+                finite_nd_bits,
             );
             if is_iframe {
                 let l3_recon = if need_recon_state {
@@ -2095,27 +2994,32 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 );
             } else {
                 let p_full = prev_full.unwrap();
-                let l3_delta = ensure_f32_len(&mut scratch.l3_delta, l3_len);
-                let l3_recon = ensure_f32_len(&mut scratch.l3_recon, l3_len);
-                let l2_delta = &scratch.l2_delta[..l2_len];
-                let l2_recon = &scratch.l2_recon[..l2_len];
-                for j in 0..l2_h {
-                    for i in 0..l2_w {
-                        l3_delta[(j * 2) * tw + (i * 2)] = l2_delta[j * l2_w + i];
-                        l3_recon[(j * 2) * tw + (i * 2)] = l2_recon[j * l2_w + i];
-                    }
-                }
-                encode_refine_lossy_pframe(
-                    l3_delta,
-                    l3_recon,
-                    tw,
-                    th,
+                let l3_recon = if need_recon_state {
+                    ensure_f32_len(&mut scratch.l3_recon, l3_len)
+                } else {
+                    &mut []
+                };
+                let b_grid = ensure_f32_len(&mut scratch.pass_b_buf, (tw / 2) * l2_h);
+                let c_grid = ensure_f32_len(&mut scratch.pass_c_buf, l2_w * (th / 2));
+                encode_refine_lossy_pframe_compact(
+                    &scratch.l2_delta[..l2_len],
+                    &scratch.l2_recon[..l2_len],
                     tile_filled,
+                    tw,
+                    1,
                     p_full,
                     tw,
                     1,
+                    tw,
+                    th,
                     eb_l3,
                     step_l3,
+                    false,
+                    &mut [],
+                    need_recon_state,
+                    l3_recon,
+                    b_grid,
+                    c_grid,
                     &mut q_l3,
                 );
             }
@@ -2155,6 +3059,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
     ))
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn encode_l1_hierarchy_lossy_iframe(
     tile_filled: &[f32],
@@ -2260,6 +3165,7 @@ fn encode_l1_hierarchy_lossy_iframe(
     );
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn encode_l1_hierarchy_lossy_pframe(
     tile_filled: &[f32],
@@ -2275,6 +3181,8 @@ fn encode_l1_hierarchy_lossy_pframe(
     b_recon: &mut [f32],
     l1_delta: &mut [f32],
     l1_recon: &mut [f32],
+    pass_b_buf: &mut [f32],
+    pass_c_buf: &mut [f32],
     q_l1: &mut QuantAcc<'_>,
 ) {
     let eb_safe = eb_safe_f32(eb_l1);
@@ -2300,7 +3208,7 @@ fn encode_l1_hierarchy_lossy_pframe(
                 let target = tile_filled[fidx];
                 let base = prev_l1_coarse[j * l1_w + i];
                 let pred = predict_l1(l1_delta, l1_w, i, j);
-                let d_hat = q_l1.push_quant(
+                let (d_hat, r_hat) = q_l1.push_quant(
                     target,
                     base,
                     pred,
@@ -2311,7 +3219,7 @@ fn encode_l1_hierarchy_lossy_pframe(
                     inv_f64,
                 );
                 l1_delta[j * l1_w + i] = d_hat;
-                l1_recon[j * l1_w + i] = base + d_hat;
+                l1_recon[j * l1_w + i] = r_hat;
             }
         }
         return;
@@ -2334,7 +3242,7 @@ fn encode_l1_hierarchy_lossy_pframe(
             let target = tile_filled[fidx];
             let base = prev_l1_coarse[(j * 4) * l1_w + (i * 4)];
             let pred = predict_l1(a_delta, b_w, i, j);
-            let d_hat = q_l1.push_quant(
+            let (d_hat, r_hat) = q_l1.push_quant(
                 target,
                 base,
                 pred,
@@ -2345,169 +3253,60 @@ fn encode_l1_hierarchy_lossy_pframe(
                 inv_f64,
             );
             a_delta[j * b_w + i] = d_hat;
-            a_recon[j * b_w + i] = base + d_hat;
+            a_recon[j * b_w + i] = r_hat;
         }
     }
 
-    for j in 0..b_h {
-        for i in 0..b_w {
-            b_delta[(j * 2) * m_w + (i * 2)] = a_delta[j * b_w + i];
-            b_recon[(j * 2) * m_w + (i * 2)] = a_recon[j * b_w + i];
-        }
-    }
-    encode_refine_lossy_pframe_strided(
-        b_delta,
-        b_recon,
-        m_w,
-        m_h,
+    encode_refine_lossy_pframe_compact(
+        &a_delta[..b_w * b_h],
+        &a_recon[..b_w * b_h],
         tile_filled,
         tw,
         8,
         prev_l1_coarse,
         l1_w,
         2,
+        m_w,
+        m_h,
         eb_l1,
         step_l1,
+        true,
+        &mut b_delta[..m_w * m_h],
+        true,
+        &mut b_recon[..m_w * m_h],
+        &mut pass_b_buf[..(m_w / 2) * b_h],
+        &mut pass_c_buf[..b_w * (m_h / 2)],
         q_l1,
     );
 
-    for j in 0..m_h {
-        for i in 0..m_w {
-            l1_delta[(j * 2) * l1_w + (i * 2)] = b_delta[j * m_w + i];
-            l1_recon[(j * 2) * l1_w + (i * 2)] = b_recon[j * m_w + i];
-        }
-    }
-    encode_refine_lossy_pframe_strided(
-        l1_delta,
-        l1_recon,
-        l1_w,
-        l1_h,
+    encode_refine_lossy_pframe_compact(
+        &b_delta[..m_w * m_h],
+        &b_recon[..m_w * m_h],
         tile_filled,
         tw,
         4,
         prev_l1_coarse,
         l1_w,
         1,
+        l1_w,
+        l1_h,
         eb_l1,
         step_l1,
+        false,
+        &mut [],
+        true,
+        &mut l1_recon[..l1_w * l1_h],
+        &mut pass_b_buf[..(l1_w / 2) * m_h],
+        &mut pass_c_buf[..m_w * (l1_h / 2)],
         q_l1,
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_refine_lossy_pframe(
-    delta: &mut [f32],
-    recon: &mut [f32],
-    w: usize,
-    h: usize,
-    tile_filled: &[f32],
-    prev_full: &[f32],
-    tw: usize,
-    stride: usize,
-    eb: f32,
-    step: f32,
-    q: &mut QuantAcc<'_>,
-) {
-    encode_refine_lossy_pframe_strided(
-        delta,
-        recon,
-        w,
-        h,
-        tile_filled,
-        tw,
-        stride,
-        prev_full,
-        tw,
-        stride,
-        eb,
-        step,
-        q,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_refine_lossy_pframe_strided(
-    delta: &mut [f32],
-    recon: &mut [f32],
-    w: usize,
-    h: usize,
-    tile_filled: &[f32],
-    tw: usize,
-    t_stride: usize,
-    prev: &[f32],
-    prev_w: usize,
-    p_stride: usize,
-    eb: f32,
-    step: f32,
-    q: &mut QuantAcc<'_>,
-) {
-    let eb_safe = eb_safe_f32(eb);
-    let inv_f64 = if step > 0.0 && step.is_finite() {
-        1.0 / f64::from(step)
-    } else {
-        0.0
-    };
-    let inv_f32 = inv_f64 as f32;
-
-    let mut y = 0;
-    while y < h {
-        let row_off = y * w;
-        let trow = (y * t_stride) * tw;
-        let prow = (y * p_stride) * prev_w;
-        let mut x = 1;
-        while x < w {
-            let pred = predict_1d_row_odd(&delta[row_off..row_off + w], x, w);
-            let target = tile_filled[trow + x * t_stride];
-            let base = prev[prow + x * p_stride];
-            let d_hat = q.push_quant(target, base, pred, eb, eb_safe, step, inv_f32, inv_f64);
-            delta[row_off + x] = d_hat;
-            recon[row_off + x] = base + d_hat;
-            x += 2;
-        }
-        y += 2;
-    }
-
-    let mut y = 1;
-    while y < h {
-        let row_off = y * w;
-        let trow = (y * t_stride) * tw;
-        let prow = (y * p_stride) * prev_w;
-        let mut x = 0;
-        while x < w {
-            let pred = predict_1d_col_odd(delta, w, h, x, y);
-            let target = tile_filled[trow + x * t_stride];
-            let base = prev[prow + x * p_stride];
-            let d_hat = q.push_quant(target, base, pred, eb, eb_safe, step, inv_f32, inv_f64);
-            delta[row_off + x] = d_hat;
-            recon[row_off + x] = base + d_hat;
-            x += 2;
-        }
-        y += 2;
-    }
-
-    let mut y = 1;
-    while y < h {
-        let row_off = y * w;
-        let trow = (y * t_stride) * tw;
-        let prow = (y * p_stride) * prev_w;
-        let mut x = 1;
-        while x < w {
-            let pred = predict_d_point(delta, w, h, x, y);
-            let target = tile_filled[trow + x * t_stride];
-            let base = prev[prow + x * p_stride];
-            let d_hat = q.push_quant(target, base, pred, eb, eb_safe, step, inv_f32, inv_f64);
-            delta[row_off + x] = d_hat;
-            recon[row_off + x] = base + d_hat;
-            x += 2;
-        }
-        y += 2;
-    }
 }
 
 /// Decode one lossy tile up to `target_level` (`1`, `2`, or `3`) directly into `scratch`.
 ///
 /// Returns `Ok(has_mask)`; when `true`, the decoded bitmask resides in `scratch.mask_buf`.
 /// Decoded grid values reside in `scratch.decoded_values(target_level, tile_lw * tile_lh)`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_tile_lossy_into(
     l1_slice: &[u8],
@@ -2521,6 +3320,9 @@ pub(crate) fn decode_tile_lossy_into(
     target_level: u8,
     scratch: &mut TileScratch,
 ) -> Result<bool, GridError> {
+    if tw == 0 || th == 0 || tw > 256 || th > 256 {
+        return Err(GridError::InvalidTileSize(tw.max(th) as u32));
+    }
     let l1_w = tw.div_ceil(4);
     let l1_h = th.div_ceil(4);
     let l2_w = tw.div_ceil(2);
@@ -2528,6 +3330,17 @@ pub(crate) fn decode_tile_lossy_into(
     let l1_len = l1_w * l1_h;
     let l2_len = l2_w * l2_h;
     let l3_len = tw * th;
+
+    let prev_w = if target_level == 2 { l2_w } else { tw };
+    let prev_len = if target_level == 2 { l2_len } else { l3_len };
+    if has_prev {
+        if scratch.prev_l1_coarse.len() < l1_len {
+            return Err(GridError::CorruptTilePayload("prev L1 state missing"));
+        }
+        if target_level > 1 && scratch.prev_recon.len() < prev_len {
+            return Err(GridError::CorruptTilePayload("prev recon state missing"));
+        }
+    }
 
     // --- Parse & decode L1 (coarse preview) ---
     let mut cursor = 0usize;
@@ -2560,31 +3373,31 @@ pub(crate) fn decode_tile_lossy_into(
     };
 
     let step_l1_coarse = coarse_l1_eb(eb) * STEP_MULT_L1C;
-    let step_l1_fine = (eb * 0.5) * STEP_MULT_L1F;
-    let step_l2 = (eb * 0.75) * STEP_MULT_L2;
+    let step_l1_fine = scale_eb_down(eb, 0.5) * STEP_MULT_L1F;
+    let step_l2 = scale_eb_down(eb, 0.75) * STEP_MULT_L2;
     let step_l3 = eb * STEP_MULT_L3;
     scratch.ensure_deq_luts(eb);
 
     let l1_sym_count = l1_len - 1;
+    parse_deq_and_patches_into(
+        l1_slice,
+        &mut cursor,
+        l1_flags,
+        l1_sym_count,
+        true,
+        step_l1_coarse,
+        &scratch.lut_l1c,
+        &mut scratch.rans_dec,
+        &mut scratch.syms,
+        &mut scratch.ext_q,
+        &mut scratch.outliers,
+        &mut scratch.ext_lo,
+        &mut scratch.ext_hi,
+        &mut scratch.deq_buf,
+        &mut scratch.outlier_patches,
+    )?;
 
     if !has_prev {
-        parse_deq_and_patches_into(
-            l1_slice,
-            &mut cursor,
-            l1_flags,
-            l1_sym_count,
-            true,
-            step_l1_coarse,
-            &scratch.lut_l1c,
-            &mut scratch.rans_dec,
-            &mut scratch.syms,
-            &mut scratch.ext_q,
-            &mut scratch.outliers,
-            &mut scratch.ext_lo,
-            &mut scratch.ext_hi,
-            &mut scratch.deq_buf,
-            &mut scratch.outlier_patches,
-        )?;
         decode_l1_hierarchy_iframe_deq(
             anchor,
             l1_w,
@@ -2597,45 +3410,20 @@ pub(crate) fn decode_tile_lossy_into(
             ensure_f32_len(&mut scratch.pass_b_buf, (l1_w / 2) * l1_h.div_ceil(2)),
         );
     } else {
-        let all_zero = parse_quant_into_scratch(
-            l1_slice,
-            &mut cursor,
-            l1_flags,
-            l1_sym_count,
-            true,
-            &mut scratch.rans_dec,
-            &mut scratch.syms,
-            &mut scratch.ext_q,
-            &mut scratch.outliers,
-            &mut scratch.ext_lo,
-            &mut scratch.ext_hi,
-        )?;
-        let prev_l1 = &scratch.prev_l1_coarse[..l1_len];
-        let mut q_l1 = QuantStreamDec {
-            all_zero,
-            syms: &scratch.syms,
-            ext_q: &scratch.ext_q,
-            outliers: &scratch.outliers,
-            sym_idx: 0,
-            ext_idx: 0,
-            out_idx: 0,
-        };
-        decode_l1_hierarchy_lossy_pframe(
+        decode_l1_hierarchy_pframe_deq(
             anchor,
-            prev_l1,
+            &scratch.prev_l1_coarse[..l1_len],
             l1_w,
             l1_h,
-            step_l1_coarse,
-            &scratch.lut_l1c,
+            &scratch.deq_buf[..l1_sym_count],
+            &scratch.outlier_patches,
+            &mut scratch.pframe_delta_patches,
             ensure_f32_len(&mut scratch.a_delta, l1_w.div_ceil(4) * l1_h.div_ceil(4)),
-            ensure_f32_len(&mut scratch.a_recon, l1_w.div_ceil(4) * l1_h.div_ceil(4)),
             ensure_f32_len(&mut scratch.b_delta, l1_w.div_ceil(2) * l1_h.div_ceil(2)),
-            ensure_f32_len(&mut scratch.b_recon, l1_w.div_ceil(2) * l1_h.div_ceil(2)),
             ensure_f32_len(&mut scratch.l1_coarse_delta, l1_len),
             ensure_f32_len(&mut scratch.l1_coarse_recon, l1_len),
-            &mut q_l1,
-        )?;
-        q_l1.finish()?;
+            ensure_f32_len(&mut scratch.pass_b_buf, (l1_w / 2) * l1_h.div_ceil(2)),
+        );
     }
 
     if target_level == 1 {
@@ -2643,8 +3431,6 @@ pub(crate) fn decode_tile_lossy_into(
     }
 
     // --- Decode L2: first refine L1 coarse -> L1 fine, then B, C, D ---
-    let prev_w = if target_level == 2 { l2_w } else { tw };
-    let prev_len = if target_level == 2 { l2_len } else { l3_len };
     let l1_in_prev_stride = if target_level == 2 { 2usize } else { 4usize };
     let l2_in_prev_stride = if target_level == 2 { 1usize } else { 2usize };
 
@@ -2663,15 +3449,58 @@ pub(crate) fn decode_tile_lossy_into(
         let mut c2 = 0usize;
         let ref_flags = read_u8_checked(l2_slice, &mut c2)?;
 
-        if !has_prev {
+        parse_deq_and_patches_into(
+            l2_slice,
+            &mut c2,
+            ref_flags,
+            l1_sym_count,
+            false,
+            step_l1_fine,
+            &scratch.lut_l1f,
+            &mut scratch.rans_dec,
+            &mut scratch.syms,
+            &mut scratch.ext_q,
+            &mut scratch.outliers,
+            &mut scratch.ext_lo,
+            &mut scratch.ext_hi,
+            &mut scratch.deq_buf,
+            &mut scratch.outlier_patches,
+        )?;
+        {
+            let l1_coarse = &scratch.l1_coarse_recon[..l1_len];
+            let l1_fine = ensure_f32_len(&mut scratch.l1_fine_recon, l1_len);
+            let deq = &scratch.deq_buf[..l1_sym_count];
+            l1_fine[0] = anchor;
+            for idx in 1..l1_len {
+                l1_fine[idx] = l1_coarse[idx] + deq[idx - 1];
+            }
+            for &(idx, target) in &scratch.outlier_patches {
+                l1_fine[idx as usize + 1] = target;
+            }
+            if has_prev {
+                let prev_recon = &scratch.prev_recon[..prev_len];
+                let l1_fine_delta = ensure_f32_len(&mut scratch.l1_fine_delta, l1_len);
+                for j in 0..l1_h {
+                    let prow = &prev_recon[(j * l1_in_prev_stride) * prev_w..];
+                    let frow = &l1_fine[j * l1_w..(j + 1) * l1_w];
+                    let drow = &mut l1_fine_delta[j * l1_w..(j + 1) * l1_w];
+                    for i in 0..l1_w {
+                        drow[i] = frow[i] - prow[i * l1_in_prev_stride];
+                    }
+                }
+            }
+        }
+
+        if l2_count > 0 {
+            let l2_flags = read_u8_checked(l2_slice, &mut c2)?;
             parse_deq_and_patches_into(
                 l2_slice,
                 &mut c2,
-                ref_flags,
-                l1_sym_count,
-                false,
-                step_l1_fine,
-                &scratch.lut_l1f,
+                l2_flags,
+                l2_count,
+                true,
+                step_l2,
+                &scratch.lut_l2,
                 &mut scratch.rans_dec,
                 &mut scratch.syms,
                 &mut scratch.ext_q,
@@ -2681,139 +3510,53 @@ pub(crate) fn decode_tile_lossy_into(
                 &mut scratch.deq_buf,
                 &mut scratch.outlier_patches,
             )?;
-            let l1_coarse = &scratch.l1_coarse_recon[..l1_len];
-            let l1_fine = ensure_f32_len(&mut scratch.l1_fine_recon, l1_len);
-            let deq = &scratch.deq_buf[..l1_sym_count];
-            l1_fine[0] = anchor;
-            for idx in 1..l1_len {
-                l1_fine[idx] = l1_coarse[idx] + deq[idx - 1];
-            }
-            for &(idx, val) in &scratch.outlier_patches {
-                l1_fine[idx as usize + 1] = val;
-            }
-        } else {
-            let all_zero = parse_quant_into_scratch(
-                l2_slice,
-                &mut c2,
-                ref_flags,
-                l1_sym_count,
-                false,
-                &mut scratch.rans_dec,
-                &mut scratch.syms,
-                &mut scratch.ext_q,
-                &mut scratch.outliers,
-                &mut scratch.ext_lo,
-                &mut scratch.ext_hi,
-            )?;
-            let mut q_l1_ref = QuantStreamDec {
-                all_zero,
-                syms: &scratch.syms,
-                ext_q: &scratch.ext_q,
-                outliers: &scratch.outliers,
-                sym_idx: 0,
-                ext_idx: 0,
-                out_idx: 0,
-            };
-            let l1_coarse = &scratch.l1_coarse_recon[..l1_len];
-            let l1_fine = ensure_f32_len(&mut scratch.l1_fine_recon, l1_len);
-            let prev_recon = &scratch.prev_recon[..prev_len];
-            let l1_fine_delta = ensure_f32_len(&mut scratch.l1_fine_delta, l1_len);
-            l1_fine[0] = anchor;
-            l1_fine_delta[0] = anchor - prev_recon[0];
-            for j in 0..l1_h {
-                let py = j * l1_in_prev_stride;
-                for i in 0..l1_w {
-                    if i == 0 && j == 0 {
-                        continue;
-                    }
-                    let idx = j * l1_w + i;
-                    let coarse = l1_coarse[idx];
-                    let ref_delta =
-                        q_l1_ref.next_delta(coarse, 0.0, step_l1_fine, &scratch.lut_l1f)?;
-                    let fine = coarse + ref_delta;
-                    l1_fine[idx] = fine;
-                    l1_fine_delta[idx] = fine - prev_recon[py * prev_w + i * l1_in_prev_stride];
-                }
-            }
-            q_l1_ref.finish()?;
-        }
-
-        if l2_count > 0 {
-            let l2_flags = read_u8_checked(l2_slice, &mut c2)?;
-            if !has_prev {
-                parse_deq_and_patches_into(
-                    l2_slice,
-                    &mut c2,
-                    l2_flags,
-                    l2_count,
-                    true,
-                    step_l2,
-                    &scratch.lut_l2,
-                    &mut scratch.rans_dec,
-                    &mut scratch.syms,
-                    &mut scratch.ext_q,
-                    &mut scratch.outliers,
-                    &mut scratch.ext_lo,
-                    &mut scratch.ext_hi,
-                    &mut scratch.deq_buf,
-                    &mut scratch.outlier_patches,
-                )?;
-                decode_refine_iframe_from_coarse_deq(
-                    &scratch.l1_fine_recon[..l1_len],
-                    ensure_f32_len(&mut scratch.l2_recon, l2_len),
-                    ensure_f32_len(&mut scratch.pass_b_buf, (l2_w / 2) * l1_h),
-                    l2_w,
-                    l2_h,
-                    &scratch.deq_buf[..l2_count],
+            if has_prev {
+                build_pframe_delta_patches(
                     &scratch.outlier_patches,
+                    &mut scratch.pframe_delta_patches,
                     0,
-                );
-            } else {
-                let all_zero = parse_quant_into_scratch(
-                    l2_slice,
-                    &mut c2,
-                    l2_flags,
-                    l2_count,
-                    true,
-                    &mut scratch.rans_dec,
-                    &mut scratch.syms,
-                    &mut scratch.ext_q,
-                    &mut scratch.outliers,
-                    &mut scratch.ext_lo,
-                    &mut scratch.ext_hi,
-                )?;
-                let mut q_l2 = QuantStreamDec {
-                    all_zero,
-                    syms: &scratch.syms,
-                    ext_q: &scratch.ext_q,
-                    outliers: &scratch.outliers,
-                    sym_idx: 0,
-                    ext_idx: 0,
-                    out_idx: 0,
-                };
-                let l2_recon = ensure_f32_len(&mut scratch.l2_recon, l2_len);
-                let l2_delta = ensure_f32_len(&mut scratch.l2_delta, l2_len);
-                let l1_fine = &scratch.l1_fine_recon[..l1_len];
-                let l1_fine_delta = &scratch.l1_fine_delta[..l1_len];
-                for j in 0..l1_h {
-                    for i in 0..l1_w {
-                        l2_delta[(j * 2) * l2_w + (i * 2)] = l1_fine_delta[j * l1_w + i];
-                        l2_recon[(j * 2) * l2_w + (i * 2)] = l1_fine[j * l1_w + i];
-                    }
-                }
-                decode_refine_lossy_pframe(
-                    l2_delta,
-                    l2_recon,
                     l2_w,
                     l2_h,
                     &scratch.prev_recon[..prev_len],
                     prev_w,
                     l2_in_prev_stride,
-                    step_l2,
-                    &scratch.lut_l2,
-                    &mut q_l2,
-                )?;
-                q_l2.finish()?;
+                );
+            }
+            let (coarse_src, refine_dst, refine_patches) = if has_prev {
+                (
+                    &scratch.l1_fine_delta[..l1_len],
+                    ensure_f32_len(&mut scratch.l2_delta, l2_len),
+                    scratch.pframe_delta_patches.as_slice(),
+                )
+            } else {
+                (
+                    &scratch.l1_fine_recon[..l1_len],
+                    ensure_f32_len(&mut scratch.l2_recon, l2_len),
+                    scratch.outlier_patches.as_slice(),
+                )
+            };
+            decode_refine_iframe_from_coarse_deq(
+                coarse_src,
+                refine_dst,
+                ensure_f32_len(&mut scratch.pass_b_buf, (l2_w / 2) * l1_h),
+                l2_w,
+                l2_h,
+                &scratch.deq_buf[..l2_count],
+                refine_patches,
+                0,
+            );
+            if has_prev {
+                reconstruct_pframe_from_delta(
+                    &scratch.l2_delta[..l2_len],
+                    &scratch.prev_recon[..prev_len],
+                    &scratch.l1_fine_recon[..l1_len],
+                    ensure_f32_len(&mut scratch.l2_recon, l2_len),
+                    l2_w,
+                    l2_h,
+                    prev_w,
+                    l2_in_prev_stride,
+                    &scratch.outlier_patches,
+                );
             }
         } else {
             if c2 != l2_slice.len() {
@@ -2843,87 +3586,77 @@ pub(crate) fn decode_tile_lossy_into(
     } else {
         let mut c3 = 0usize;
         let l3_flags = read_u8_checked(l3_slice, &mut c3)?;
-
-        if !has_prev {
-            parse_deq_and_patches_into(
-                l3_slice,
-                &mut c3,
-                l3_flags,
-                l3_count,
-                true,
-                step_l3,
-                &scratch.lut_l3,
-                &mut scratch.rans_dec,
-                &mut scratch.syms,
-                &mut scratch.ext_q,
-                &mut scratch.outliers,
-                &mut scratch.ext_lo,
-                &mut scratch.ext_hi,
-                &mut scratch.deq_buf,
-                &mut scratch.outlier_patches,
-            )?;
-            decode_refine_iframe_from_coarse_deq(
-                &scratch.l2_recon[..l2_len],
-                ensure_f32_len(&mut scratch.l3_recon, l3_len),
-                ensure_f32_len(&mut scratch.pass_b_buf, (tw / 2) * l2_h),
-                tw,
-                th,
-                &scratch.deq_buf[..l3_count],
+        parse_deq_and_patches_into(
+            l3_slice,
+            &mut c3,
+            l3_flags,
+            l3_count,
+            true,
+            step_l3,
+            &scratch.lut_l3,
+            &mut scratch.rans_dec,
+            &mut scratch.syms,
+            &mut scratch.ext_q,
+            &mut scratch.outliers,
+            &mut scratch.ext_lo,
+            &mut scratch.ext_hi,
+            &mut scratch.deq_buf,
+            &mut scratch.outlier_patches,
+        )?;
+        if has_prev {
+            build_pframe_delta_patches(
                 &scratch.outlier_patches,
+                &mut scratch.pframe_delta_patches,
                 0,
-            );
-        } else {
-            let all_zero = parse_quant_into_scratch(
-                l3_slice,
-                &mut c3,
-                l3_flags,
-                l3_count,
-                true,
-                &mut scratch.rans_dec,
-                &mut scratch.syms,
-                &mut scratch.ext_q,
-                &mut scratch.outliers,
-                &mut scratch.ext_lo,
-                &mut scratch.ext_hi,
-            )?;
-            let mut q_l3 = QuantStreamDec {
-                all_zero,
-                syms: &scratch.syms,
-                ext_q: &scratch.ext_q,
-                outliers: &scratch.outliers,
-                sym_idx: 0,
-                ext_idx: 0,
-                out_idx: 0,
-            };
-            let l3_recon = ensure_f32_len(&mut scratch.l3_recon, l3_len);
-            let l3_delta = ensure_f32_len(&mut scratch.l3_delta, l3_len);
-            let l2_recon = &scratch.l2_recon[..l2_len];
-            let l2_delta = &scratch.l2_delta[..l2_len];
-            for j in 0..l2_h {
-                for i in 0..l2_w {
-                    l3_delta[(j * 2) * tw + (i * 2)] = l2_delta[j * l2_w + i];
-                    l3_recon[(j * 2) * tw + (i * 2)] = l2_recon[j * l2_w + i];
-                }
-            }
-            decode_refine_lossy_pframe(
-                l3_delta,
-                l3_recon,
                 tw,
                 th,
                 &scratch.prev_recon[..prev_len],
                 prev_w,
                 1,
-                step_l3,
-                &scratch.lut_l3,
-                &mut q_l3,
-            )?;
-            q_l3.finish()?;
+            );
+        }
+        let (coarse_src, refine_dst, refine_patches) = if has_prev {
+            (
+                &scratch.l2_delta[..l2_len],
+                ensure_f32_len(&mut scratch.l3_delta, l3_len),
+                scratch.pframe_delta_patches.as_slice(),
+            )
+        } else {
+            (
+                &scratch.l2_recon[..l2_len],
+                ensure_f32_len(&mut scratch.l3_recon, l3_len),
+                scratch.outlier_patches.as_slice(),
+            )
+        };
+        decode_refine_iframe_from_coarse_deq(
+            coarse_src,
+            refine_dst,
+            ensure_f32_len(&mut scratch.pass_b_buf, (tw / 2) * l2_h),
+            tw,
+            th,
+            &scratch.deq_buf[..l3_count],
+            refine_patches,
+            0,
+        );
+        if has_prev {
+            reconstruct_pframe_from_delta(
+                &scratch.l3_delta[..l3_len],
+                &scratch.prev_recon[..prev_len],
+                &scratch.l2_recon[..l2_len],
+                ensure_f32_len(&mut scratch.l3_recon, l3_len),
+                tw,
+                th,
+                prev_w,
+                1,
+                &scratch.outlier_patches,
+            );
         }
     }
 
     Ok(has_mask)
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn decode_l1_hierarchy_iframe_deq(
     anchor: f32,
@@ -3009,40 +3742,49 @@ fn decode_l1_hierarchy_iframe_deq(
     );
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_l1_hierarchy_lossy_pframe(
+fn decode_l1_hierarchy_pframe_deq(
     anchor: f32,
     prev_l1_coarse: &[f32],
     l1_w: usize,
     l1_h: usize,
-    step_l1: f32,
-    deq_lut: &[f32; 256],
+    deq: &[f32],
+    patches: &[(u32, f32)],
+    delta_patches: &mut Vec<(u32, f32)>,
     a_delta: &mut [f32],
-    a_recon: &mut [f32],
     b_delta: &mut [f32],
-    b_recon: &mut [f32],
     l1_delta: &mut [f32],
     l1_recon: &mut [f32],
-    q_l1: &mut QuantStreamDec<'_>,
-) -> Result<(), GridError> {
+    pass_b_buf: &mut [f32],
+) {
     let base_00 = prev_l1_coarse[0];
+    let mut p = 0usize;
 
     if l1_w <= 4 && l1_h <= 4 {
         l1_recon[0] = anchor;
         l1_delta[0] = anchor - base_00;
+        let mut idx = 0usize;
         for j in 0..l1_h {
             for i in 0..l1_w {
                 if i == 0 && j == 0 {
                     continue;
                 }
                 let base = prev_l1_coarse[j * l1_w + i];
-                let pred = predict_l1(l1_delta, l1_w, i, j);
-                let d_hat = q_l1.next_delta(base, pred, step_l1, deq_lut)?;
+                let (d_hat, r_hat) = if p < patches.len() && patches[p].0 as usize == idx {
+                    let target = patches[p].1;
+                    p += 1;
+                    (target - base, target)
+                } else {
+                    let d = predict_l1(l1_delta, l1_w, i, j) + deq[idx];
+                    (d, base + d)
+                };
                 l1_delta[j * l1_w + i] = d_hat;
-                l1_recon[j * l1_w + i] = base + d_hat;
+                l1_recon[j * l1_w + i] = r_hat;
+                idx += 1;
             }
         }
-        return Ok(());
+        return;
     }
 
     let m_w = l1_w.div_ceil(2);
@@ -3050,122 +3792,88 @@ fn decode_l1_hierarchy_lossy_pframe(
     let b_w = m_w.div_ceil(2);
     let b_h = m_h.div_ceil(2);
 
-    a_recon[0] = anchor;
     a_delta[0] = anchor - base_00;
+    let mut off = 0usize;
     for j in 0..b_h {
         for i in 0..b_w {
             if i == 0 && j == 0 {
                 continue;
             }
             let base = prev_l1_coarse[(j * 4) * l1_w + (i * 4)];
-            let pred = predict_l1(a_delta, b_w, i, j);
-            let d_hat = q_l1.next_delta(base, pred, step_l1, deq_lut)?;
+            let d_hat = if p < patches.len() && patches[p].0 as usize == off {
+                let target = patches[p].1;
+                p += 1;
+                target - base
+            } else {
+                predict_l1(a_delta, b_w, i, j) + deq[off]
+            };
             a_delta[j * b_w + i] = d_hat;
-            a_recon[j * b_w + i] = base + d_hat;
+            off += 1;
         }
     }
 
-    for j in 0..b_h {
-        for i in 0..b_w {
-            b_delta[(j * 2) * m_w + (i * 2)] = a_delta[j * b_w + i];
-            b_recon[(j * 2) * m_w + (i * 2)] = a_recon[j * b_w + i];
-        }
-    }
-    decode_refine_lossy_pframe(
-        b_delta,
-        b_recon,
+    let b_count = m_w * m_h - b_w * b_h;
+    let b_end = off + b_count;
+    let p_b_end = p + patches[p..].partition_point(|&(raw_idx, _)| (raw_idx as usize) < b_end);
+    build_pframe_delta_patches(
+        &patches[p..p_b_end],
+        delta_patches,
+        off,
         m_w,
         m_h,
         prev_l1_coarse,
         l1_w,
         2,
-        step_l1,
-        deq_lut,
-        q_l1,
-    )?;
+    );
+    decode_refine_iframe_from_coarse_deq(
+        &a_delta[..b_w * b_h],
+        &mut b_delta[..m_w * m_h],
+        &mut pass_b_buf[..(m_w / 2) * b_h],
+        m_w,
+        m_h,
+        &deq[off..b_end],
+        delta_patches,
+        off,
+    );
 
-    for j in 0..m_h {
-        for i in 0..m_w {
-            l1_delta[(j * 2) * l1_w + (i * 2)] = b_delta[j * m_w + i];
-            l1_recon[(j * 2) * l1_w + (i * 2)] = b_recon[j * m_w + i];
-        }
-    }
-    decode_refine_lossy_pframe(
-        l1_delta,
-        l1_recon,
+    build_pframe_delta_patches(
+        &patches[p_b_end..],
+        delta_patches,
+        b_end,
         l1_w,
         l1_h,
         prev_l1_coarse,
         l1_w,
         1,
-        step_l1,
-        deq_lut,
-        q_l1,
-    )
-}
+    );
+    decode_refine_iframe_from_coarse_deq(
+        &b_delta[..m_w * m_h],
+        &mut l1_delta[..l1_w * l1_h],
+        &mut pass_b_buf[..(l1_w / 2) * m_h],
+        l1_w,
+        l1_h,
+        &deq[b_end..],
+        delta_patches,
+        b_end,
+    );
 
-/// General P-frame refinement decoder (handles outliers + temporal base).
-#[allow(clippy::too_many_arguments)]
-fn decode_refine_lossy_pframe(
-    delta: &mut [f32],
-    recon: &mut [f32],
-    w: usize,
-    h: usize,
-    prev: &[f32],
-    prev_w: usize,
-    prev_stride: usize,
-    step: f32,
-    deq_lut: &[f32; 256],
-    q: &mut QuantStreamDec<'_>,
-) -> Result<(), GridError> {
-    let mut y = 0;
-    while y < h {
-        let row_off = y * w;
-        let prow = (y * prev_stride) * prev_w;
-        let mut x = 1;
-        while x < w {
-            let pred = predict_1d_row_odd(&delta[row_off..row_off + w], x, w);
-            let base = prev[prow + x * prev_stride];
-            let d_hat = q.next_delta(base, pred, step, deq_lut)?;
-            delta[row_off + x] = d_hat;
-            recon[row_off + x] = base + d_hat;
-            x += 2;
-        }
-        y += 2;
+    let l1_len = l1_w * l1_h;
+    for idx in 0..l1_len {
+        l1_recon[idx] = prev_l1_coarse[idx] + l1_delta[idx];
     }
+    l1_recon[0] = anchor;
 
-    let mut y = 1;
-    while y < h {
-        let row_off = y * w;
-        let prow = (y * prev_stride) * prev_w;
-        let mut x = 0;
-        while x < w {
-            let pred = predict_1d_col_odd(delta, w, h, x, y);
-            let base = prev[prow + x * prev_stride];
-            let d_hat = q.next_delta(base, pred, step, deq_lut)?;
-            delta[row_off + x] = d_hat;
-            recon[row_off + x] = base + d_hat;
-            x += 2;
+    // Apply exact outlier targets from stages A, B, and C so |base| >> |target| never loses precision.
+    if !patches.is_empty() {
+        for &(raw_idx, target) in &patches[..p] {
+            let a_idx = (raw_idx as usize) + 1;
+            let aj = a_idx / b_w;
+            let ai = a_idx % b_w;
+            l1_recon[(aj * 4) * l1_w + (ai * 4)] = target;
         }
-        y += 2;
+        apply_outlier_targets(&patches[p..p_b_end], off, m_w, m_h, l1_recon, l1_w, 2);
+        apply_outlier_targets(&patches[p_b_end..], b_end, l1_w, l1_h, l1_recon, l1_w, 1);
     }
-
-    let mut y = 1;
-    while y < h {
-        let row_off = y * w;
-        let prow = (y * prev_stride) * prev_w;
-        let mut x = 1;
-        while x < w {
-            let pred = predict_d_point(delta, w, h, x, y);
-            let base = prev[prow + x * prev_stride];
-            let d_hat = q.next_delta(base, pred, step, deq_lut)?;
-            delta[row_off + x] = d_hat;
-            recon[row_off + x] = base + d_hat;
-            x += 2;
-        }
-        y += 2;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3173,14 +3881,18 @@ fn decode_refine_lossy_pframe(
 // ---------------------------------------------------------------------------
 
 /// Encode one lossless tile (`tw x th`, staged in `scratch.tile_buf[..tw*th]`).
+#[inline(always)]
 pub(crate) fn encode_tile_lossless_with_scratch(
-    prev_filled: Option<&[f32]>,
+    prev_state: Option<&TileReconState>,
     has_mask: bool,
     tw: usize,
     th: usize,
     need_recon_state: bool,
     scratch: &mut TileScratch,
-) -> Result<(EncodedTileLevels, Option<Vec<f32>>), GridError> {
+) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+    if tw == 0 || th == 0 || tw > 256 || th > 256 {
+        return Err(GridError::InvalidTileSize(tw.max(th) as u32));
+    }
     let l1_w = tw.div_ceil(4);
     let l1_h = th.div_ceil(4);
     let l2_w = tw.div_ceil(2);
@@ -3188,6 +3900,25 @@ pub(crate) fn encode_tile_lossless_with_scratch(
     let l1_len = l1_w * l1_h;
     let l2_len = l2_w * l2_h;
     let l3_len = tw * th;
+
+    if scratch.tile_buf.len() < l3_len {
+        return Err(GridError::InputLengthMismatch {
+            expected: l3_len,
+            actual: scratch.tile_buf.len(),
+        });
+    }
+    if has_mask && scratch.mask_buf.len() < l3_len.div_ceil(8) {
+        return Err(GridError::CorruptTilePayload("tile mask buffer too small"));
+    }
+    let prev_filled = match prev_state {
+        Some(prev) => {
+            if prev.full.len() < l3_len {
+                return Err(GridError::CorruptTilePayload("prev tile state mismatch"));
+            }
+            Some(&prev.full[..l3_len])
+        }
+        None => None,
+    };
 
     let tile_filled = &scratch.tile_buf[..l3_len];
     let anchor = tile_filled[0];
@@ -3309,7 +4040,10 @@ pub(crate) fn encode_tile_lossless_with_scratch(
     }
 
     let recon_opt = if need_recon_state {
-        Some(tile_filled.to_vec())
+        Some(TileReconState {
+            l1_coarse: Vec::new(),
+            full: tile_filled.to_vec(),
+        })
     } else {
         None
     };
@@ -3324,6 +4058,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
     ))
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn encode_refine_lossless(
     delta: &mut [f32],
@@ -3386,6 +4121,7 @@ fn encode_refine_lossless(
 }
 
 /// Decode one lossless tile up to `target_level` (`1`, `2`, or `3`) directly into `scratch`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_tile_lossless_into(
     l1_slice: &[u8],
@@ -3397,6 +4133,9 @@ pub(crate) fn decode_tile_lossless_into(
     target_level: u8,
     scratch: &mut TileScratch,
 ) -> Result<bool, GridError> {
+    if tw == 0 || th == 0 || tw > 256 || th > 256 {
+        return Err(GridError::InvalidTileSize(tw.max(th) as u32));
+    }
     let l1_w = tw.div_ceil(4);
     let l1_h = th.div_ceil(4);
     let l2_w = tw.div_ceil(2);
@@ -3404,6 +4143,15 @@ pub(crate) fn decode_tile_lossless_into(
     let l1_len = l1_w * l1_h;
     let l2_len = l2_w * l2_h;
     let l3_len = tw * th;
+
+    let prev_len_check = match target_level {
+        1 => l1_len,
+        2 => l2_len,
+        _ => l3_len,
+    };
+    if has_prev && scratch.prev_recon.len() < prev_len_check {
+        return Err(GridError::CorruptTilePayload("prev recon state missing"));
+    }
 
     let mut cursor = 0usize;
     let l1_flags = read_u8_checked(l1_slice, &mut cursor)?;
@@ -3602,6 +4350,7 @@ pub(crate) fn decode_tile_lossless_into(
     Ok(has_mask)
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn decode_refine_lossless(
     delta: &mut [f32],

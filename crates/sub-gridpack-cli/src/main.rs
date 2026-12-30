@@ -1,5 +1,6 @@
 //! `sub-gridpack` CLI: pack, unpack, roi, info, verify, measure.
 
+mod dispatch;
 mod inspect;
 mod measure;
 mod synthetic;
@@ -9,9 +10,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::process;
 
-use sub_gridpack_core::{
-    decode_frame, decode_roi, encode_grid, encode_series, DecodeLevel, ErrorBound, GridSpec, Roi,
-};
+use sub_gridpack_core::{compute_rel_error_bound, DecodeLevel, ErrorBound, GridSpec, Roi};
+
+use crate::dispatch::{decode_frame, decode_roi, encode_grid, encode_series};
 
 use crate::inspect::{error_mode_name, inspect_container};
 use crate::measure::{compute_max_abs_err, run_measure, verify_roi_crop_exact, MeasureOptions};
@@ -810,30 +811,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 let err = compute_max_abs_err(ref_slice, &l3.values, nodata_opt)?;
                 let effective_eb = match h.error_mode {
                     0 => h.error_bound,
-                    1 => {
-                        let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
-                        for &v in ref_slice {
-                            let is_nd = match nodata_opt {
-                                Some(b) => {
-                                    v.to_bits() == b || (f32::from_bits(b).is_nan() && v.is_nan())
-                                }
-                                None => false,
-                            };
-                            if !is_nd && v.is_finite() {
-                                if v < mn {
-                                    mn = v;
-                                }
-                                if v > mx {
-                                    mx = v;
-                                }
-                            }
-                        }
-                        if mn.is_finite() && mx.is_finite() {
-                            h.error_bound * (mx - mn)
-                        } else {
-                            0.0
-                        }
-                    }
+                    1 => compute_rel_error_bound(ref_slice, nodata_opt, h.error_bound),
                     other => return Err(format!("unsupported error_mode {other}")),
                 };
                 if err > effective_eb {

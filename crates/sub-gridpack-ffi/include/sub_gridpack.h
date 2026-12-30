@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_GRIDPACK_VERSION_MAJOR 0
-#define SUB_GRIDPACK_VERSION_MINOR 2
+#define SUB_GRIDPACK_VERSION_MINOR 3
 #define SUB_GRIDPACK_VERSION_PATCH 0
-#define SUB_GRIDPACK_VERSION_STRING "0.2.0"
+#define SUB_GRIDPACK_VERSION_STRING "0.3.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_GRIDPACK_OK 0
@@ -67,7 +67,7 @@ typedef struct SubGridPackGridSpec {
  * Parsed metadata from the 64-byte SGP1 container header.
  */
 typedef struct SubGridPackHeaderInfo {
-    uint8_t  version;       /**< Container format version (2). */
+    uint8_t  version;       /**< Container format version (3). */
     uint8_t  flags;         /**< Bitmask of SUB_GRIDPACK_FLAG_* bits. */
     uint8_t  error_mode;    /**< SUB_GRIDPACK_MODE_ABS, _REL, or _LOSSLESS. */
     uint8_t  tile_shift;    /**< Log2 of tile dimension (6..=8 -> 64, 128, 256). */
@@ -87,13 +87,21 @@ typedef struct SubGridPackHeaderInfo {
 } SubGridPackHeaderInfo;
 
 /**
- * Axis-aligned region of interest in full-resolution grid coordinates.
+ * Axis-aligned region of interest in requested-level grid coordinates.
+ *
+ * Level dimensions are `ceil(width / stride) x ceil(height / stride)`, where
+ * `stride` is `4` for `SUB_GRIDPACK_LEVEL_L1`, `2` for `SUB_GRIDPACK_LEVEL_L2`,
+ * and `1` for `SUB_GRIDPACK_LEVEL_L3` (full resolution).
+ *
+ * Example: for a `1024 x 1024` container decoded at `SUB_GRIDPACK_LEVEL_L1`
+ * (level dimensions `256 x 256`), `{ .x = 64, .y = 64, .width = 64, .height = 64 }`
+ * selects the coarse quadrant corresponding to full-resolution `[256..512, 256..512]`.
  */
 typedef struct SubGridPackRoi {
-    uint32_t x;      /**< Leftmost column index (inclusive). */
-    uint32_t y;      /**< First row index (inclusive). */
-    uint32_t width;  /**< ROI width in cells (> 0). */
-    uint32_t height; /**< ROI height in cells (> 0). */
+    uint32_t x;      /**< Leftmost column index at the requested level (inclusive). */
+    uint32_t y;      /**< First row index at the requested level (inclusive). */
+    uint32_t width;  /**< ROI width in cells at the requested level (> 0). */
+    uint32_t height; /**< ROI height in cells at the requested level (> 0). */
 } SubGridPackRoi;
 
 /**
@@ -119,6 +127,8 @@ int32_t sub_gridpack_error_code(void);
 /**
  * Parse and validate the 64-byte SGP1 header without decoding payloads.
  *
+ * `sgp` must point to at least `sgp_len` readable bytes; `out_info` must be a
+ * valid non-null writable pointer. On failure, `*out_info` is left unmodified.
  * Returns SUB_GRIDPACK_OK on success or a negative SUB_GRIDPACK_ERR_* code.
  */
 int32_t sub_gridpack_header_info(
@@ -130,9 +140,11 @@ int32_t sub_gridpack_header_info(
 /**
  * Encode a 2D row-major float32 grid into a newly allocated SGP1 buffer.
  *
- * On success, `*out_buf` and `*out_len` describe a buffer that the caller
- * must release with sub_gridpack_free(). Returns SUB_GRIDPACK_OK or a
- * negative SUB_GRIDPACK_ERR_* code.
+ * `spec`, `values` (`value_count` elements), `out_buf`, and `out_len` must be
+ * valid non-null pointers. On success, `*out_buf` and `*out_len` describe a
+ * library-owned buffer that the caller must release with sub_gridpack_free().
+ * On failure, `*out_buf` and `*out_len` are left unmodified. Returns
+ * SUB_GRIDPACK_OK or a negative SUB_GRIDPACK_ERR_* code.
  */
 int32_t sub_gridpack_encode_f32(
     const SubGridPackGridSpec *spec,
@@ -149,9 +161,11 @@ int32_t sub_gridpack_encode_f32(
  * Decode frame `frame_idx` at progressive level `level` (SUB_GRIDPACK_LEVEL_L1,
  * _L2, or _L3) into a newly allocated row-major float32 buffer.
  *
- * On success, `*out_values` holds `(*out_width) * (*out_height)` float32 values
- * and must be released with sub_gridpack_free(). Returns SUB_GRIDPACK_OK or a
- * negative SUB_GRIDPACK_ERR_* code.
+ * `sgp` (`sgp_len` bytes), `out_values`, `out_width`, and `out_height` must be
+ * valid non-null pointers. On success, `*out_values` holds
+ * `(*out_width) * (*out_height)` float32 values and must be released with
+ * sub_gridpack_free(). On failure, output pointers are left unmodified.
+ * Returns SUB_GRIDPACK_OK or a negative SUB_GRIDPACK_ERR_* code.
  */
 int32_t sub_gridpack_decode_f32(
     const uint8_t *sgp,
@@ -164,12 +178,15 @@ int32_t sub_gridpack_decode_f32(
 );
 
 /**
- * Decode only the tiles intersecting `roi` for frame `frame_idx` at progressive
- * level `level` into a newly allocated row-major float32 buffer.
+ * Decode only the tiles intersecting `roi` (in requested-level coordinates; see
+ * `SubGridPackRoi`) for frame `frame_idx` at progressive level `level` into a
+ * newly allocated row-major float32 buffer.
  *
- * On success, `*out_values` holds `(*out_width) * (*out_height)` float32 values
- * and must be released with sub_gridpack_free(). Returns SUB_GRIDPACK_OK or a
- * negative SUB_GRIDPACK_ERR_* code.
+ * `sgp` (`sgp_len` bytes), `roi`, `out_values`, `out_width`, and `out_height`
+ * must be valid non-null pointers. On success, `*out_values` holds
+ * `(*out_width) * (*out_height)` float32 values and must be released with
+ * sub_gridpack_free(). On failure, output pointers are left unmodified.
+ * Returns SUB_GRIDPACK_OK or a negative SUB_GRIDPACK_ERR_* code.
  */
 int32_t sub_gridpack_decode_roi_f32(
     const uint8_t *sgp,
@@ -186,7 +203,8 @@ int32_t sub_gridpack_decode_roi_f32(
  * Release any buffer returned by sub_gridpack_encode_f32(),
  * sub_gridpack_decode_f32(), or sub_gridpack_decode_roi_f32().
  *
- * Passing NULL is a safe no-op. Preserves the thread-local error state.
+ * Passing NULL is a safe no-op. Do not free a pointer more than once or pass
+ * pointers not allocated by this library. Preserves the thread-local error state.
  */
 void sub_gridpack_free(void *ptr);
 

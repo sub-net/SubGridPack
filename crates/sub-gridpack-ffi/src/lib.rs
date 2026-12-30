@@ -8,9 +8,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
+#[cfg(target_arch = "x86_64")]
+use sub_gridpack_core::dispatch::{
+    decode_tile_lossless_inline, decode_tile_lossy_inline, encode_tile_lossless_inline,
+    encode_tile_lossy_inline, EncodedTileLevels, TileOps, TileReconState, TileScratch,
+};
+use sub_gridpack_core::dispatch::{
+    decode_frame_with_ops, decode_roi_with_ops, encode_grid_with_ops, PortableTileOps,
+};
 use sub_gridpack_core::{
-    decode_frame, decode_roi, encode_grid, read_header, DecodeLevel, ErrorBound, GridSpec, Roi,
-    SgpHeader,
+    read_header, DecodeLevel, DecodedGrid, ErrorBound, GridError, GridSpec, Roi, SgpHeader,
 };
 
 pub const SUB_GRIDPACK_OK: i32 = 0;
@@ -31,6 +38,327 @@ pub const SUB_GRIDPACK_LEVEL_L3: u32 = 3;
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 const EMPTY_CSTR: &[u8] = b"\0";
 const PANIC_CSTR: &[u8] = b"internal panic\0";
+
+#[inline]
+fn has_avx2_fma_bmi2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct Avx2TileOps;
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2TileOps {
+    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_tile_lossy_avx2(
+        prev_state: Option<&TileReconState>,
+        has_mask: bool,
+        tw: usize,
+        th: usize,
+        eb: f32,
+        write_effective_eb: bool,
+        need_recon_state: bool,
+        scratch: &mut TileScratch,
+    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+        encode_tile_lossy_inline(
+            prev_state,
+            has_mask,
+            tw,
+            th,
+            eb,
+            write_effective_eb,
+            need_recon_state,
+            scratch,
+        )
+    }
+
+    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn encode_tile_lossless_avx2(
+        prev_state: Option<&TileReconState>,
+        has_mask: bool,
+        tw: usize,
+        th: usize,
+        need_recon_state: bool,
+        scratch: &mut TileScratch,
+    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+        encode_tile_lossless_inline(
+            prev_state,
+            has_mask,
+            tw,
+            th,
+            need_recon_state,
+            scratch,
+        )
+    }
+
+    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_tile_lossy_avx2(
+        l1_slice: &[u8],
+        l2_slice: &[u8],
+        l3_slice: &[u8],
+        has_prev: bool,
+        tw: usize,
+        th: usize,
+        header_eb: f32,
+        expect_effective_eb: bool,
+        target_level: u8,
+        scratch: &mut TileScratch,
+    ) -> Result<bool, GridError> {
+        decode_tile_lossy_inline(
+            l1_slice,
+            l2_slice,
+            l3_slice,
+            has_prev,
+            tw,
+            th,
+            header_eb,
+            expect_effective_eb,
+            target_level,
+            scratch,
+        )
+    }
+
+    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_tile_lossless_avx2(
+        l1_slice: &[u8],
+        l2_slice: &[u8],
+        l3_slice: &[u8],
+        has_prev: bool,
+        tw: usize,
+        th: usize,
+        target_level: u8,
+        scratch: &mut TileScratch,
+    ) -> Result<bool, GridError> {
+        decode_tile_lossless_inline(
+            l1_slice,
+            l2_slice,
+            l3_slice,
+            has_prev,
+            tw,
+            th,
+            target_level,
+            scratch,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl TileOps for Avx2TileOps {
+    #[inline]
+    fn encode_tile_lossy(
+        prev_state: Option<&TileReconState>,
+        has_mask: bool,
+        tw: usize,
+        th: usize,
+        eb: f32,
+        write_effective_eb: bool,
+        need_recon_state: bool,
+        scratch: &mut TileScratch,
+    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+        if has_avx2_fma_bmi2() {
+            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
+            // `avx2`, `fma`, `bmi1`, and `bmi2`.
+            unsafe {
+                Self::encode_tile_lossy_avx2(
+                    prev_state,
+                    has_mask,
+                    tw,
+                    th,
+                    eb,
+                    write_effective_eb,
+                    need_recon_state,
+                    scratch,
+                )
+            }
+        } else {
+            PortableTileOps::encode_tile_lossy(
+                prev_state,
+                has_mask,
+                tw,
+                th,
+                eb,
+                write_effective_eb,
+                need_recon_state,
+                scratch,
+            )
+        }
+    }
+
+    #[inline]
+    fn encode_tile_lossless(
+        prev_state: Option<&TileReconState>,
+        has_mask: bool,
+        tw: usize,
+        th: usize,
+        need_recon_state: bool,
+        scratch: &mut TileScratch,
+    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+        if has_avx2_fma_bmi2() {
+            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
+            // `avx2`, `fma`, `bmi1`, and `bmi2`.
+            unsafe {
+                Self::encode_tile_lossless_avx2(
+                    prev_state,
+                    has_mask,
+                    tw,
+                    th,
+                    need_recon_state,
+                    scratch,
+                )
+            }
+        } else {
+            PortableTileOps::encode_tile_lossless(
+                prev_state,
+                has_mask,
+                tw,
+                th,
+                need_recon_state,
+                scratch,
+            )
+        }
+    }
+
+    #[inline]
+    fn decode_tile_lossy(
+        l1_slice: &[u8],
+        l2_slice: &[u8],
+        l3_slice: &[u8],
+        has_prev: bool,
+        tw: usize,
+        th: usize,
+        header_eb: f32,
+        expect_effective_eb: bool,
+        target_level: u8,
+        scratch: &mut TileScratch,
+    ) -> Result<bool, GridError> {
+        if has_avx2_fma_bmi2() {
+            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
+            // `avx2`, `fma`, `bmi1`, and `bmi2`.
+            unsafe {
+                Self::decode_tile_lossy_avx2(
+                    l1_slice,
+                    l2_slice,
+                    l3_slice,
+                    has_prev,
+                    tw,
+                    th,
+                    header_eb,
+                    expect_effective_eb,
+                    target_level,
+                    scratch,
+                )
+            }
+        } else {
+            PortableTileOps::decode_tile_lossy(
+                l1_slice,
+                l2_slice,
+                l3_slice,
+                has_prev,
+                tw,
+                th,
+                header_eb,
+                expect_effective_eb,
+                target_level,
+                scratch,
+            )
+        }
+    }
+
+    #[inline]
+    fn decode_tile_lossless(
+        l1_slice: &[u8],
+        l2_slice: &[u8],
+        l3_slice: &[u8],
+        has_prev: bool,
+        tw: usize,
+        th: usize,
+        target_level: u8,
+        scratch: &mut TileScratch,
+    ) -> Result<bool, GridError> {
+        if has_avx2_fma_bmi2() {
+            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
+            // `avx2`, `fma`, `bmi1`, and `bmi2`.
+            unsafe {
+                Self::decode_tile_lossless_avx2(
+                    l1_slice,
+                    l2_slice,
+                    l3_slice,
+                    has_prev,
+                    tw,
+                    th,
+                    target_level,
+                    scratch,
+                )
+            }
+        } else {
+            PortableTileOps::decode_tile_lossless(
+                l1_slice,
+                l2_slice,
+                l3_slice,
+                has_prev,
+                tw,
+                th,
+                target_level,
+                scratch,
+            )
+        }
+    }
+}
+
+fn dispatch_encode_grid(
+    spec: &GridSpec,
+    values: &[f32],
+    bound: ErrorBound,
+    tile_size: u32,
+) -> Result<Vec<u8>, GridError> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma_bmi2() {
+        return encode_grid_with_ops::<Avx2TileOps>(spec, values, bound, tile_size);
+    }
+    encode_grid_with_ops::<PortableTileOps>(spec, values, bound, tile_size)
+}
+
+fn dispatch_decode_frame(
+    data: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma_bmi2() {
+        return decode_frame_with_ops::<Avx2TileOps>(data, frame_idx, level);
+    }
+    decode_frame_with_ops::<PortableTileOps>(data, frame_idx, level)
+}
+
+fn dispatch_decode_roi(
+    data: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma_bmi2() {
+        return decode_roi_with_ops::<Avx2TileOps>(data, frame_idx, roi, level);
+    }
+    decode_roi_with_ops::<PortableTileOps>(data, frame_idx, roi, level)
+}
 
 /// 16-byte aligned allocation header so a single `sub_gridpack_free(void *ptr)`
 /// safely releases both `uint8_t*` and `float*` buffers with exact Rust Layout.
@@ -281,13 +609,22 @@ pub extern "C" fn sub_gridpack_error() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn sub_gridpack_error_code() -> i32 {
-    LAST_CODE
-        .try_with(|slot| {
-            slot.try_borrow()
-                .map(|g| *g)
-                .unwrap_or(SUB_GRIDPACK_ERR_PANIC)
-        })
-        .unwrap_or(SUB_GRIDPACK_ERR_PANIC)
+    let res = catch_unwind(|| {
+        LAST_CODE
+            .try_with(|slot| {
+                slot.try_borrow()
+                    .map(|g| *g)
+                    .unwrap_or(SUB_GRIDPACK_ERR_PANIC)
+            })
+            .unwrap_or(SUB_GRIDPACK_ERR_PANIC)
+    });
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
 }
 
 /// # Safety
@@ -383,7 +720,7 @@ pub unsafe extern "C" fn sub_gridpack_encode_f32(
             },
         };
         let vals = unsafe { slice::from_raw_parts(values, value_count) };
-        match encode_grid(&grid_spec, vals, bound, tile_size) {
+        match dispatch_encode_grid(&grid_spec, vals, bound, tile_size) {
             Ok(encoded) => match alloc_bytes(&encoded) {
                 Ok(ptr) => {
                     unsafe {
@@ -446,7 +783,7 @@ pub unsafe extern "C" fn sub_gridpack_decode_f32(
                 return code;
             }
         };
-        match decode_frame(bytes, frame_idx, dec_level) {
+        match dispatch_decode_frame(bytes, frame_idx, dec_level) {
             Ok(grid) => match alloc_f32s(&grid.values) {
                 Ok(ptr) => {
                     unsafe {
@@ -518,7 +855,7 @@ pub unsafe extern "C" fn sub_gridpack_decode_roi_f32(
             width: c_roi.width,
             height: c_roi.height,
         };
-        match decode_roi(bytes, frame_idx, core_roi, dec_level) {
+        match dispatch_decode_roi(bytes, frame_idx, core_roi, dec_level) {
             Ok(grid) => match alloc_f32s(&grid.values) {
                 Ok(ptr) => {
                     unsafe {
@@ -685,7 +1022,7 @@ mod tests {
                     SUB_GRIDPACK_OK
                 );
                 assert_eq!(info.version, sub_gridpack_core::VERSION);
-                assert_eq!(info.version, 2);
+                assert_eq!(info.version, 3);
                 assert_eq!(info.width, w);
                 assert_eq!(info.height, h);
                 assert_eq!(info.frame_count, 1);
@@ -776,6 +1113,245 @@ mod tests {
                 sub_gridpack_free(dec_ptr.cast());
                 sub_gridpack_free(sgp_ptr.cast());
             }
+        }
+    }
+
+    #[test]
+    fn ffi_dispatched_vs_portable_bit_exact_parity() {
+        use sub_gridpack_core::dispatch::encode_series_with_ops;
+
+        let w = 192u32;
+        let h = 160u32;
+        let mut grid_nodata = synthetic_terrain(w, h);
+        grid_nodata[0] = f32::from_bits(0x7FC0_0000);
+        let mut grid_finite = synthetic_terrain(w, h);
+        grid_finite[17] = -0.0f32;
+        grid_finite[29] = f32::from_bits(1);
+
+        let roi = SubGridPackRoi {
+            x: 47,
+            y: 35,
+            width: 99,
+            height: 83,
+        };
+        let core_roi = Roi {
+            x: roi.x,
+            y: roi.y,
+            width: roi.width,
+            height: roi.height,
+        };
+
+        let cases = [
+            (
+                grid_nodata.as_slice(),
+                SUB_GRIDPACK_MODE_ABS,
+                1e-3f32,
+                ErrorBound::Abs(1e-3),
+                1u8,
+            ),
+            (
+                grid_finite.as_slice(),
+                SUB_GRIDPACK_MODE_LOSSLESS,
+                0.0f32,
+                ErrorBound::Lossless,
+                0u8,
+            ),
+        ];
+
+        for (grid, mode, eb, core_bound, has_nd) in cases {
+            let c_spec = SubGridPackGridSpec {
+                width: w,
+                height: h,
+                origin_x_m: 500_000.0,
+                origin_y_m: 5_200_000.0,
+                cell_size_x_m: 1.0,
+                cell_size_y_m: 1.0,
+                nodata_bits: 0x7FC0_0000,
+                has_nodata: has_nd,
+                origin_bottom_left: 0,
+                _reserved: [0; 2],
+            };
+            let core_spec = GridSpec {
+                width: w,
+                height: h,
+                origin_x_m: 500_000.0,
+                origin_y_m: 5_200_000.0,
+                cell_size_x_m: 1.0,
+                cell_size_y_m: 1.0,
+                origin_bottom_left: false,
+                nodata_bits: if has_nd != 0 { Some(0x7FC0_0000) } else { None },
+            };
+
+            let port_sgp =
+                encode_grid_with_ops::<PortableTileOps>(&core_spec, grid, core_bound, 128)
+                    .unwrap();
+
+            unsafe {
+                let mut sgp_ptr: *mut u8 = ptr::null_mut();
+                let mut sgp_len: usize = 0;
+                assert_eq!(
+                    sub_gridpack_encode_f32(
+                        &c_spec,
+                        grid.as_ptr(),
+                        grid.len(),
+                        mode,
+                        eb,
+                        128,
+                        &mut sgp_ptr,
+                        &mut sgp_len,
+                    ),
+                    SUB_GRIDPACK_OK
+                );
+                let ffi_sgp = slice::from_raw_parts(sgp_ptr, sgp_len);
+                assert_eq!(ffi_sgp, port_sgp.as_slice(), "FFI encode differs from portable");
+
+                for (c_lvl, core_lvl) in [
+                    (SUB_GRIDPACK_LEVEL_L1, DecodeLevel::L1Coarse),
+                    (SUB_GRIDPACK_LEVEL_L2, DecodeLevel::L2Mid),
+                    (SUB_GRIDPACK_LEVEL_L3, DecodeLevel::L3Full),
+                ] {
+                    let port_dec =
+                        decode_frame_with_ops::<PortableTileOps>(&port_sgp, 0, core_lvl).unwrap();
+                    let mut dec_ptr: *mut f32 = ptr::null_mut();
+                    let mut dec_w = 0u32;
+                    let mut dec_h = 0u32;
+                    assert_eq!(
+                        sub_gridpack_decode_f32(
+                            sgp_ptr,
+                            sgp_len,
+                            0,
+                            c_lvl,
+                            &mut dec_ptr,
+                            &mut dec_w,
+                            &mut dec_h,
+                        ),
+                        SUB_GRIDPACK_OK
+                    );
+                    assert_eq!((dec_w, dec_h), (port_dec.width, port_dec.height));
+                    let ffi_dec = slice::from_raw_parts(dec_ptr, (dec_w * dec_h) as usize);
+                    for (i, (&a, &b)) in ffi_dec.iter().zip(port_dec.values.iter()).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "frame bit mismatch at {i}");
+                    }
+                    sub_gridpack_free(dec_ptr.cast());
+
+                    let lvl_roi = SubGridPackRoi {
+                        x: (port_dec.width / 4).max(1),
+                        y: (port_dec.height / 5).max(1),
+                        width: (port_dec.width / 2).max(1),
+                        height: (port_dec.height / 2).max(1),
+                    };
+                    let lvl_core_roi = Roi {
+                        x: lvl_roi.x,
+                        y: lvl_roi.y,
+                        width: lvl_roi.width,
+                        height: lvl_roi.height,
+                    };
+                    let port_roi = decode_roi_with_ops::<PortableTileOps>(
+                        &port_sgp,
+                        0,
+                        lvl_core_roi,
+                        core_lvl,
+                    )
+                    .unwrap();
+                    let mut roi_ptr: *mut f32 = ptr::null_mut();
+                    let mut roi_w = 0u32;
+                    let mut roi_h = 0u32;
+                    assert_eq!(
+                        sub_gridpack_decode_roi_f32(
+                            sgp_ptr,
+                            sgp_len,
+                            0,
+                            &lvl_roi,
+                            c_lvl,
+                            &mut roi_ptr,
+                            &mut roi_w,
+                            &mut roi_h,
+                        ),
+                        SUB_GRIDPACK_OK
+                    );
+                    assert_eq!((roi_w, roi_h), (port_roi.width, port_roi.height));
+                    let ffi_roi = slice::from_raw_parts(roi_ptr, (roi_w * roi_h) as usize);
+                    for (i, (&a, &b)) in ffi_roi.iter().zip(port_roi.values.iter()).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "roi bit mismatch at {i}");
+                    }
+                    sub_gridpack_free(roi_ptr.cast());
+                }
+
+                sub_gridpack_free(sgp_ptr.cast());
+            }
+        }
+
+        // Also verify P-frame decode & ROI decode parity through FFI.
+        let frame0 = synthetic_terrain(w, h);
+        let frame1: Vec<f32> = frame0.iter().enumerate().map(|(i, &v)| v + (i % 7) as f32 * 0.02).collect();
+        let frame2: Vec<f32> = frame1.iter().enumerate().map(|(i, &v)| v - (i % 5) as f32 * 0.015).collect();
+        let series_spec = GridSpec {
+            width: w,
+            height: h,
+            origin_x_m: 0.0,
+            origin_y_m: 0.0,
+            cell_size_x_m: 1.0,
+            cell_size_y_m: 1.0,
+            origin_bottom_left: false,
+            nodata_bits: None,
+        };
+        let series_sgp = encode_series_with_ops::<PortableTileOps>(
+            &series_spec,
+            &[&frame0, &frame1, &frame2],
+            ErrorBound::Abs(1e-3),
+            64,
+            3,
+        )
+        .unwrap();
+        let port_p =
+            decode_frame_with_ops::<PortableTileOps>(&series_sgp, 2, DecodeLevel::L3Full).unwrap();
+        let port_p_roi =
+            decode_roi_with_ops::<PortableTileOps>(&series_sgp, 2, core_roi, DecodeLevel::L3Full)
+                .unwrap();
+
+        unsafe {
+            let mut dec_ptr: *mut f32 = ptr::null_mut();
+            let mut dec_w = 0u32;
+            let mut dec_h = 0u32;
+            assert_eq!(
+                sub_gridpack_decode_f32(
+                    series_sgp.as_ptr(),
+                    series_sgp.len(),
+                    2,
+                    SUB_GRIDPACK_LEVEL_L3,
+                    &mut dec_ptr,
+                    &mut dec_w,
+                    &mut dec_h,
+                ),
+                SUB_GRIDPACK_OK
+            );
+            let ffi_p = slice::from_raw_parts(dec_ptr, (dec_w * dec_h) as usize);
+            for (i, (&a, &b)) in ffi_p.iter().zip(port_p.values.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "P-frame bit mismatch at {i}");
+            }
+            sub_gridpack_free(dec_ptr.cast());
+
+            let mut roi_ptr: *mut f32 = ptr::null_mut();
+            let mut roi_w = 0u32;
+            let mut roi_h = 0u32;
+            assert_eq!(
+                sub_gridpack_decode_roi_f32(
+                    series_sgp.as_ptr(),
+                    series_sgp.len(),
+                    2,
+                    &roi,
+                    SUB_GRIDPACK_LEVEL_L3,
+                    &mut roi_ptr,
+                    &mut roi_w,
+                    &mut roi_h,
+                ),
+                SUB_GRIDPACK_OK
+            );
+            let ffi_p_roi = slice::from_raw_parts(roi_ptr, (roi_w * roi_h) as usize);
+            for (i, (&a, &b)) in ffi_p_roi.iter().zip(port_p_roi.values.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "P-frame ROI bit mismatch at {i}");
+            }
+            sub_gridpack_free(roi_ptr.cast());
         }
     }
 }

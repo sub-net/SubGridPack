@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use rayon::prelude::*;
 
 use crate::bitmask::{extract_nodata_mask_into, fill_nodata_scanline};
+use crate::dispatch::{PortableTileOps, TileOps};
 use crate::error::GridError;
 use crate::format::{
     parse_frame_directory_with_header, parse_frame_tile_layout, tile_size_to_shift, FrameDirEntry,
@@ -15,10 +16,7 @@ use crate::format::{
     FLAG_TIME_SERIES, FRAME_DIR_ENTRY_LEN, FRAME_KIND_DELTA_PREV, FRAME_KIND_KEYFRAME, HEADER_LEN,
     MAX_CELLS, MAX_FRAMES, TILE_INDEX_ENTRY_LEN, VERSION,
 };
-use crate::stz::{
-    decode_tile_lossless_into, decode_tile_lossy_into, encode_tile_lossless_with_scratch,
-    encode_tile_lossy_with_scratch, EncodedTileLevels, TileReconState, TileScratch,
-};
+use crate::stz::{encode_finite_nodata_bits, EncodedTileLevels, TileReconState, TileScratch};
 
 struct ChainFrame<'a> {
     bytes: &'a [u8],
@@ -143,7 +141,17 @@ pub fn encode_grid(
     bound: ErrorBound,
     tile_size: u32,
 ) -> Result<Vec<u8>, GridError> {
-    encode_series(spec, &[values], bound, tile_size, 1)
+    encode_grid_with_ops::<PortableTileOps>(spec, values, bound, tile_size)
+}
+
+/// Encode a single 2D `f32` grid into an `SGP1` container using custom [`TileOps`].
+pub fn encode_grid_with_ops<O: TileOps>(
+    spec: &GridSpec,
+    values: &[f32],
+    bound: ErrorBound,
+    tile_size: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_with_ops::<O>(spec, &[values], bound, tile_size, 1)
 }
 
 /// Encode a single 2D `f32` grid strictly on the calling thread (never spawns threads,
@@ -154,7 +162,17 @@ pub fn encode_grid_scalar(
     bound: ErrorBound,
     tile_size: u32,
 ) -> Result<Vec<u8>, GridError> {
-    encode_series_scalar(spec, &[values], bound, tile_size, 1)
+    encode_grid_scalar_with_ops::<PortableTileOps>(spec, values, bound, tile_size)
+}
+
+/// Encode a single 2D `f32` grid strictly on the calling thread using custom [`TileOps`].
+pub fn encode_grid_scalar_with_ops<O: TileOps>(
+    spec: &GridSpec,
+    values: &[f32],
+    bound: ErrorBound,
+    tile_size: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_scalar_with_ops::<O>(spec, &[values], bound, tile_size, 1)
 }
 
 /// Encode a multi-frame 2D `f32` time-series into an `SGP1` container.
@@ -174,7 +192,18 @@ pub fn encode_series(
     tile_size: u32,
     keyframe_interval: u32,
 ) -> Result<Vec<u8>, GridError> {
-    encode_series_impl(
+    encode_series_with_ops::<PortableTileOps>(spec, frames, bound, tile_size, keyframe_interval)
+}
+
+/// Encode a multi-frame 2D `f32` time-series using custom [`TileOps`].
+pub fn encode_series_with_ops<O: TileOps>(
+    spec: &GridSpec,
+    frames: &[&[f32]],
+    bound: ErrorBound,
+    tile_size: u32,
+    keyframe_interval: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_impl::<O>(
         spec,
         frames,
         bound,
@@ -192,11 +221,28 @@ pub fn encode_series_scalar(
     tile_size: u32,
     keyframe_interval: u32,
 ) -> Result<Vec<u8>, GridError> {
-    encode_series_impl(spec, frames, bound, tile_size, keyframe_interval, false)
+    encode_series_scalar_with_ops::<PortableTileOps>(
+        spec,
+        frames,
+        bound,
+        tile_size,
+        keyframe_interval,
+    )
+}
+
+/// Encode a multi-frame 2D `f32` time-series strictly on the calling thread using custom [`TileOps`].
+pub fn encode_series_scalar_with_ops<O: TileOps>(
+    spec: &GridSpec,
+    frames: &[&[f32]],
+    bound: ErrorBound,
+    tile_size: u32,
+    keyframe_interval: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_impl::<O>(spec, frames, bound, tile_size, keyframe_interval, false)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_single_tile(
+fn encode_single_tile<O: TileOps>(
     frame: &[f32],
     prev_state: Option<&TileReconState>,
     nodata_bits: Option<u32>,
@@ -241,23 +287,12 @@ fn encode_single_tile(
     } else {
         false
     };
+    scratch.finite_nd_bits = encode_finite_nodata_bits(nodata_bits);
 
     if is_lossless {
-        let (levels, full_opt) = encode_tile_lossless_with_scratch(
-            prev_state.map(|s| s.full.as_slice()),
-            has_mask,
-            tw,
-            th,
-            need_recon_state,
-            scratch,
-        )?;
-        let recon_opt = full_opt.map(|full| TileReconState {
-            l1_coarse: Vec::new(),
-            full,
-        });
-        Ok((levels, recon_opt))
+        O::encode_tile_lossless(prev_state, has_mask, tw, th, need_recon_state, scratch)
     } else {
-        encode_tile_lossy_with_scratch(
+        O::encode_tile_lossy(
             prev_state,
             has_mask,
             tw,
@@ -270,7 +305,7 @@ fn encode_single_tile(
     }
 }
 
-fn encode_series_impl(
+fn encode_series_impl<O: TileOps>(
     spec: &GridSpec,
     frames: &[&[f32]],
     bound: ErrorBound,
@@ -283,20 +318,6 @@ fn encode_series_impl(
 
     if frames.is_empty() || frames.len() > MAX_FRAMES as usize {
         return Err(GridError::InvalidFrameCount(frames.len() as u32));
-    }
-
-    let cells = (spec.width as usize)
-        .checked_mul(spec.height as usize)
-        .ok_or(GridError::DimensionsOverflow)?;
-
-    for frame in frames {
-        if frame.len() != cells {
-            return Err(GridError::InputLengthMismatch {
-                expected: cells,
-                actual: frame.len(),
-            });
-        }
-        validate_frame_finiteness(frame, spec.nodata_bits)?;
     }
 
     let (error_mode, header_error_bound, is_lossless) = match bound {
@@ -322,6 +343,20 @@ fn encode_series_impl(
         }
         ErrorBound::Lossless => (ERROR_MODE_LOSSLESS, 0.0, true),
     };
+
+    let cells = (spec.width as usize)
+        .checked_mul(spec.height as usize)
+        .ok_or(GridError::DimensionsOverflow)?;
+
+    for frame in frames {
+        if frame.len() != cells {
+            return Err(GridError::InputLengthMismatch {
+                expected: cells,
+                actual: frame.len(),
+            });
+        }
+        validate_frame_finiteness(frame, spec.nodata_bits, is_lossless)?;
+    }
 
     let tile_cols = spec.width.div_ceil(tile_size);
     let tile_rows = spec.height.div_ceil(tile_size);
@@ -387,7 +422,7 @@ fn encode_series_impl(
 
         let effective_eb = match error_mode {
             ERROR_MODE_ABS => header_error_bound,
-            ERROR_MODE_REL => compute_rel_eb(frame, spec.nodata_bits, header_error_bound),
+            ERROR_MODE_REL => compute_rel_error_bound(frame, spec.nodata_bits, header_error_bound),
             _ => 0.0,
         };
         let write_effective_eb = error_mode == ERROR_MODE_REL;
@@ -403,7 +438,7 @@ fn encode_series_impl(
                 (0..tile_count)
                     .into_par_iter()
                     .map_init(TileScratch::new, |scratch, tile_idx| {
-                        encode_single_tile(
+                        encode_single_tile::<O>(
                             frame,
                             prev_slice.map(|p| &p[tile_idx]),
                             spec.nodata_bits,
@@ -424,7 +459,7 @@ fn encode_series_impl(
                 let scratch = scalar_scratch.get_or_insert_with(TileScratch::new);
                 let mut res = Vec::with_capacity(tile_count);
                 for tile_idx in 0..tile_count {
-                    res.push(encode_single_tile(
+                    res.push(encode_single_tile::<O>(
                         frame,
                         prev_slice.map(|p| &p[tile_idx]),
                         spec.nodata_bits,
@@ -449,7 +484,7 @@ fn encode_series_impl(
             let scratch = scalar_scratch.get_or_insert_with(TileScratch::new);
             let mut res = Vec::with_capacity(tile_count);
             for tile_idx in 0..tile_count {
-                res.push(encode_single_tile(
+                res.push(encode_single_tile::<O>(
                     frame,
                     prev_slice.map(|p| &p[tile_idx]),
                     spec.nodata_bits,
@@ -558,7 +593,16 @@ pub fn decode_frame(
     frame_idx: u32,
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
-    decode_frame_impl(sgp, frame_idx, level, cfg!(feature = "parallel"))
+    decode_frame_with_ops::<PortableTileOps>(sgp, frame_idx, level)
+}
+
+/// Decode a full frame at the requested progressive `DecodeLevel` using custom [`TileOps`].
+pub fn decode_frame_with_ops<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    decode_frame_impl::<O>(sgp, frame_idx, level, cfg!(feature = "parallel"))
 }
 
 /// Decode a full frame strictly on the calling thread.
@@ -567,10 +611,19 @@ pub fn decode_frame_scalar(
     frame_idx: u32,
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
-    decode_frame_impl(sgp, frame_idx, level, false)
+    decode_frame_scalar_with_ops::<PortableTileOps>(sgp, frame_idx, level)
 }
 
-fn decode_frame_impl(
+/// Decode a full frame strictly on the calling thread using custom [`TileOps`].
+pub fn decode_frame_scalar_with_ops<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    decode_frame_impl::<O>(sgp, frame_idx, level, false)
+}
+
+fn decode_frame_impl<O: TileOps>(
     sgp: &[u8],
     frame_idx: u32,
     level: DecodeLevel,
@@ -578,7 +631,7 @@ fn decode_frame_impl(
 ) -> Result<DecodedGrid, GridError> {
     let header = SgpHeader::parse(sgp)?;
     let (lw, lh) = header.level_dimensions(level);
-    decode_roi_with_header(
+    decode_roi_with_header::<O>(
         sgp,
         &header,
         frame_idx,
@@ -603,8 +656,18 @@ pub fn decode_roi(
     roi: Roi,
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
+    decode_roi_with_ops::<PortableTileOps>(sgp, frame_idx, roi, level)
+}
+
+/// Decode only tiles intersecting `roi` for `frame_idx` at `level` using custom [`TileOps`].
+pub fn decode_roi_with_ops<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
     let header = SgpHeader::parse(sgp)?;
-    decode_roi_with_header(sgp, &header, frame_idx, roi, level, cfg!(feature = "parallel"))
+    decode_roi_with_header::<O>(sgp, &header, frame_idx, roi, level, cfg!(feature = "parallel"))
 }
 
 /// Decode only tiles intersecting `roi` strictly on the calling thread.
@@ -614,8 +677,18 @@ pub fn decode_roi_scalar(
     roi: Roi,
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
+    decode_roi_scalar_with_ops::<PortableTileOps>(sgp, frame_idx, roi, level)
+}
+
+/// Decode only tiles intersecting `roi` strictly on the calling thread using custom [`TileOps`].
+pub fn decode_roi_scalar_with_ops<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
     let header = SgpHeader::parse(sgp)?;
-    decode_roi_with_header(sgp, &header, frame_idx, roi, level, false)
+    decode_roi_with_header::<O>(sgp, &header, frame_idx, roi, level, false)
 }
 
 struct DecodeCtx<'a> {
@@ -640,8 +713,9 @@ struct DecodeCtx<'a> {
 
 impl<'a> DecodeCtx<'a> {
     /// Decode one tile `(ty, tx)` across all chain frames into `scratch`, returning
-    /// `(has_mask, tile_lw, tile_lh)`. Decoded values reside in `scratch.decoded_slice(level_num, tile_lw * tile_lh)`.
-    fn decode_tile_chain(
+    /// `(has_mask, tw, th, tile_lw, tile_lh)`. Decoded values reside in
+    /// `scratch.decoded_values(level_num, tile_lw * tile_lh)`.
+    fn decode_tile_chain<O: TileOps>(
         &self,
         ty: usize,
         tx: usize,
@@ -668,7 +742,7 @@ impl<'a> DecodeCtx<'a> {
 
             let has_prev = step_idx > 0;
             has_mask = if self.is_lossless {
-                decode_tile_lossless_into(
+                O::decode_tile_lossless(
                     l1_slice,
                     l2_slice,
                     l3_slice,
@@ -679,7 +753,7 @@ impl<'a> DecodeCtx<'a> {
                     scratch,
                 )?
             } else {
-                decode_tile_lossy_into(
+                O::decode_tile_lossy(
                     l1_slice,
                     l2_slice,
                     l3_slice,
@@ -744,7 +818,7 @@ impl<'a> DecodeCtx<'a> {
         }
     }
 
-    fn decode_tile_row_sequential(
+    fn decode_tile_row_sequential<O: TileOps>(
         &self,
         ty: usize,
         local_y0: usize,
@@ -754,7 +828,7 @@ impl<'a> DecodeCtx<'a> {
     ) -> Result<(), GridError> {
         for tx in self.tx0..=self.tx1 {
             let (has_mask, tw, _th, tile_lw, tile_lh) =
-                self.decode_tile_chain(ty, tx, scratch)?;
+                self.decode_tile_chain::<O>(ty, tx, scratch)?;
             let tile_values = scratch.decoded_values(self.level_num, tile_lw * tile_lh);
             let tile_mask = if has_mask {
                 Some(scratch.mask_buf.as_slice())
@@ -776,7 +850,7 @@ impl<'a> DecodeCtx<'a> {
     }
 }
 
-fn decode_roi_with_header(
+fn decode_roi_with_header<O: TileOps>(
     sgp: &[u8],
     header: &SgpHeader,
     frame_idx: u32,
@@ -906,7 +980,7 @@ fn decode_roi_with_header(
             bands.into_par_iter().try_for_each_init(
                 TileScratch::new,
                 |scratch, (ty, local_y0, copy_h, band)| {
-                    ctx.decode_tile_row_sequential(ty, local_y0, copy_h, band, scratch)
+                    ctx.decode_tile_row_sequential::<O>(ty, local_y0, copy_h, band, scratch)
                 },
             )?;
         } else {
@@ -926,7 +1000,7 @@ fn decode_roi_with_header(
                         .into_par_iter()
                         .map_init(TileScratch::new, |scratch, tx| {
                             let (has_mask, tw, _th, tile_lw, tile_lh) =
-                                ctx.decode_tile_chain(ty, tx, scratch)?;
+                                ctx.decode_tile_chain::<O>(ty, tx, scratch)?;
                             let vals = scratch
                                 .decoded_values(level_num, tile_lw * tile_lh)
                                 .to_vec();
@@ -964,7 +1038,7 @@ fn decode_roi_with_header(
     } else {
         let mut scratch = TileScratch::new();
         for (ty, local_y0, copy_h, band) in bands {
-            ctx.decode_tile_row_sequential(ty, local_y0, copy_h, band, &mut scratch)?;
+            ctx.decode_tile_row_sequential::<O>(ty, local_y0, copy_h, band, &mut scratch)?;
         }
     }
 
@@ -973,7 +1047,7 @@ fn decode_roi_with_header(
         let _ = (use_parallel, total_tiles, num_tile_cols);
         let mut scratch = TileScratch::new();
         for (ty, local_y0, copy_h, band) in bands {
-            ctx.decode_tile_row_sequential(ty, local_y0, copy_h, band, &mut scratch)?;
+            ctx.decode_tile_row_sequential::<O>(ty, local_y0, copy_h, band, &mut scratch)?;
         }
     }
 
@@ -1030,7 +1104,11 @@ fn validate_spec(spec: &GridSpec) -> Result<(), GridError> {
     Ok(())
 }
 
-fn validate_frame_finiteness(frame: &[f32], nodata_bits: Option<u32>) -> Result<(), GridError> {
+fn validate_frame_finiteness(
+    frame: &[f32],
+    nodata_bits: Option<u32>,
+    is_lossless: bool,
+) -> Result<(), GridError> {
     match nodata_bits {
         None => {
             if frame.iter().any(|v| !v.is_finite()) {
@@ -1038,13 +1116,22 @@ fn validate_frame_finiteness(frame: &[f32], nodata_bits: Option<u32>) -> Result<
             }
         }
         Some(nd_bits) => {
-            let nd_is_nan = f32::from_bits(nd_bits).is_nan();
-            for &v in frame {
-                if !v.is_finite() {
-                    let is_expected_nd =
-                        (nd_is_nan && v.is_nan()) || v.to_bits() == nd_bits;
-                    if !is_expected_nd {
+            if is_lossless {
+                // In lossless mode (including Abs(0.0)/Rel(0.0)), every non-finite sample
+                // must match `nodata_bits` bit-for-bit so round-trip never canonicalizes NaN payloads.
+                for &v in frame {
+                    if !v.is_finite() && v.to_bits() != nd_bits {
                         return Err(GridError::NonFiniteInput);
+                    }
+                }
+            } else {
+                let nd_is_nan = f32::from_bits(nd_bits).is_nan();
+                for &v in frame {
+                    if !v.is_finite() {
+                        let is_expected_nd = (nd_is_nan && v.is_nan()) || v.to_bits() == nd_bits;
+                        if !is_expected_nd {
+                            return Err(GridError::NonFiniteInput);
+                        }
                     }
                 }
             }
@@ -1053,7 +1140,15 @@ fn validate_frame_finiteness(frame: &[f32], nodata_bits: Option<u32>) -> Result<
     Ok(())
 }
 
-fn compute_rel_eb(frame: &[f32], nodata_bits: Option<u32>, rel: f32) -> f32 {
+/// Compute the effective absolute error bound for `ErrorBound::Rel(rel)` on `frame`,
+/// rounded downward to `f32` so `f64::from(eb) <= (f64::from(max) - f64::from(min)) * f64::from(rel)`.
+///
+/// Exported so verification tools and callers compute the exact same `Rel` tolerance as the encoder.
+#[must_use]
+pub fn compute_rel_error_bound(frame: &[f32], nodata_bits: Option<u32>, rel: f32) -> f32 {
+    if !rel.is_finite() || rel <= 0.0 {
+        return 0.0;
+    }
     let mut min_v = f32::INFINITY;
     let mut max_v = f32::NEG_INFINITY;
     let nd_is_nan = nodata_bits.is_some_and(|b| f32::from_bits(b).is_nan());
@@ -1062,6 +1157,9 @@ fn compute_rel_eb(frame: &[f32], nodata_bits: Option<u32>, rel: f32) -> f32 {
             if (nd_is_nan && v.is_nan()) || v.to_bits() == nd_bits {
                 continue;
             }
+        }
+        if !v.is_finite() {
+            continue;
         }
         if v < min_v {
             min_v = v;
@@ -1074,10 +1172,16 @@ fn compute_rel_eb(frame: &[f32], nodata_bits: Option<u32>, rel: f32) -> f32 {
         return 0.0;
     }
     let range = f64::from(max_v) - f64::from(min_v);
-    let eb = (range * f64::from(rel)) as f32;
-    if eb.is_finite() && eb >= 0.0 {
-        eb
-    } else {
-        0.0
+    let exact = range * f64::from(rel);
+    if !exact.is_finite() || exact <= 0.0 {
+        return 0.0;
     }
+    let mut eb = exact as f32;
+    if !eb.is_finite() {
+        eb = f32::MAX;
+    }
+    if f64::from(eb) > exact && eb > 0.0 {
+        eb = f32::from_bits(eb.to_bits() - 1);
+    }
+    eb
 }
