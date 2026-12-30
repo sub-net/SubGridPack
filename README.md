@@ -3,6 +3,7 @@
 SubGridPack (`SGP1`) is a pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`) error-bounded codec for 2D scientific rasters, digital elevation models (DEMs), and time-series physical fields with progressive tiled decode and random-access region-of-interest (ROI) extraction.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubGridPack>
+- **GitHub mirror:** <https://github.com/sub-net/SubGridPack> · **All Sub-Net OSS:** <https://github.com/sub-net>
 
 ## Crates
 
@@ -191,4 +192,4 @@ const patch = decode_roi_f32(sgp, 0, 256, 256, 256, 256, 3);
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT-NC — see [LICENSE](LICENSE).
