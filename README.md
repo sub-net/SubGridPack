@@ -192,4 +192,4 @@ const patch = decode_roi_f32(sgp, 0, 256, 256, 256, 256, 3);
 
 ## License
 
-MIT-NC — see [LICENSE](LICENSE).
+MITNC-1.1 — see [LICENSE](LICENSE).
