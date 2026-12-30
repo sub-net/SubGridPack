@@ -1,0 +1,741 @@
+//! Deterministic synthetic benchmark suite and Section 5.2 gate checker.
+
+use std::env;
+use std::fs;
+use std::hint::black_box;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use sub_gridpack_core::rans::{decode_rans_with_workers, encode_rans};
+use sub_gridpack_core::{
+    decode_frame, decode_roi, encode_grid, encode_series, DecodeLevel, ErrorBound, GridSpec, Roi,
+};
+
+use crate::inspect::inspect_container;
+use crate::synthetic::{
+    generate_synthetic_dem, generate_synthetic_flood_series, DEFAULT_NODATA_BITS,
+};
+
+const FULL_WARMUP: usize = 3;
+const FULL_ROUNDS: usize = 11;
+const QUICK_WARMUP: usize = 1;
+const QUICK_ROUNDS: usize = 3;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureOptions {
+    pub quick: bool,
+    pub check_gates: bool,
+    pub tile_size: u32,
+    pub error_bound: f32,
+    pub nodata_border: u32,
+}
+
+impl Default for MeasureOptions {
+    fn default() -> Self {
+        Self {
+            quick: false,
+            check_gates: false,
+            tile_size: 128,
+            error_bound: 1e-3,
+            nodata_border: 0,
+        }
+    }
+}
+
+struct DemBenchResult {
+    label: String,
+    width: u32,
+    height: u32,
+    raw_bytes: usize,
+    packed_bytes: usize,
+    ratio_vs_raw: f64,
+    zstd_bytes: Option<usize>,
+    ratio_vs_zstd: Option<f64>,
+    zstd_decode_ms: Option<(f64, &'static str)>,
+    l1_prefix_bytes: u64,
+    l1_prefix_pct: f64,
+    encode_ms: f64,
+    decode_full_ms: f64,
+    decode_mb_s: f64,
+    roi_size: Option<(u32, u32)>,
+    roi_decode_ms: Option<f64>,
+    roi_speedup: Option<f64>,
+    roi_bit_exact: bool,
+    max_abs_err: f32,
+}
+
+struct SeriesBenchResult {
+    width: u32,
+    height: u32,
+    frames: u32,
+    raw_bytes: usize,
+    packed_bytes: usize,
+    ratio_vs_raw: f64,
+    zstd_bytes: Option<usize>,
+    ratio_vs_zstd: Option<f64>,
+    encode_ms: f64,
+    decode_last_ms: f64,
+    max_abs_err: f32,
+}
+
+struct RecoilBenchResult {
+    payload_bytes: usize,
+    split1_bytes: usize,
+    split16_bytes: usize,
+    overhead_pct: f64,
+    workers_exact: bool,
+}
+
+pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
+    let warmup = if opts.quick { QUICK_WARMUP } else { FULL_WARMUP };
+    let rounds = if opts.quick { QUICK_ROUNDS } else { FULL_ROUNDS };
+
+    let (w1, h1) = if opts.quick { (256, 256) } else { (1024, 1024) };
+    let (w2, h2, roi_w, roi_h) = if opts.quick {
+        (512, 512, 64, 64)
+    } else {
+        (2048, 2048, 256, 256)
+    };
+    let (fw, fh, fcount) = if opts.quick {
+        (128, 128, 5)
+    } else {
+        (512, 512, 10)
+    };
+
+    let dem1 = bench_dem(
+        &format!("dem_{w1}x{h1}"),
+        w1,
+        h1,
+        None,
+        opts,
+        warmup,
+        rounds,
+    )?;
+    print_dem_result(&dem1, opts.error_bound);
+
+    let dem2 = bench_dem(
+        &format!("dem_{w2}x{h2}"),
+        w2,
+        h2,
+        Some((roi_w, roi_h)),
+        opts,
+        warmup,
+        rounds,
+    )?;
+    print_dem_result(&dem2, opts.error_bound);
+
+    let series = bench_flood_series(fw, fh, fcount, opts)?;
+    print_series_result(&series, opts.error_bound);
+
+    // Full-frame 1024x1024 symbol stream (1_048_576 symbols) matches Recoil paper's
+    // full-frame split granularity; --quick uses 262_144 symbols for fast smoke checks.
+    let recoil_len = if opts.quick { 262_144 } else { 1_048_576 };
+    let recoil = bench_recoil_overhead(recoil_len)?;
+    print_recoil_result(&recoil);
+
+    if opts.check_gates {
+        check_gates(&dem1, &dem2, &series, &recoil, opts)?;
+    }
+
+    Ok(())
+}
+
+fn bench_dem(
+    label: &str,
+    width: u32,
+    height: u32,
+    roi_dims: Option<(u32, u32)>,
+    opts: MeasureOptions,
+    warmup: usize,
+    rounds: usize,
+) -> Result<DemBenchResult, String> {
+    let values = generate_synthetic_dem(width, height, opts.nodata_border, DEFAULT_NODATA_BITS);
+    let raw_bytes = values.len() * 4;
+    let spec = GridSpec {
+        width,
+        height,
+        origin_x_m: 500_000.0,
+        origin_y_m: 5_200_000.0,
+        cell_size_x_m: 1.0,
+        cell_size_y_m: 1.0,
+        origin_bottom_left: false,
+        nodata_bits: if opts.nodata_border > 0 {
+            Some(DEFAULT_NODATA_BITS)
+        } else {
+            None
+        },
+    };
+
+    let t_enc = Instant::now();
+    let sgp = encode_grid(&spec, &values, ErrorBound::Abs(opts.error_bound), opts.tile_size)
+        .map_err(|e| format!("{label} encode failed: {e}"))?;
+    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+    let layout = inspect_container(&sgp)?;
+    let decoded = decode_frame(&sgp, 0, DecodeLevel::L3Full)
+        .map_err(|e| format!("{label} decode failed: {e}"))?;
+
+    let max_abs_err = compute_max_abs_err(&values, &decoded.values, spec.nodata_bits)?;
+
+    let decode_full_ms = median_ms(warmup, rounds, || {
+        let d = decode_frame(&sgp, 0, DecodeLevel::L3Full).expect("decode_frame");
+        black_box(d.values.len());
+    });
+    let decode_mb_s = ((raw_bytes as f64) / 1_000_000.0) / (decode_full_ms / 1000.0).max(1e-9);
+
+    let mut roi_decode_ms = None;
+    let mut roi_speedup = None;
+    let mut roi_bit_exact = true;
+
+    if let Some((rw, rh)) = roi_dims {
+        // Place ROI off-grid to exercise multi-tile intersections realistically.
+        let rx = (width / 3).min(width.saturating_sub(rw));
+        let ry = (height / 3).min(height.saturating_sub(rh));
+        let roi = Roi {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+        };
+        let roi_grid = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full)
+            .map_err(|e| format!("{label} ROI decode failed: {e}"))?;
+
+        roi_bit_exact = verify_roi_crop_exact(&decoded.values, width, roi, &roi_grid.values);
+        if !roi_bit_exact {
+            return Err(format!("{label}: ROI decode mismatch vs full-frame crop"));
+        }
+
+        let ms = median_ms(warmup, rounds, || {
+            let r = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full).expect("decode_roi");
+            black_box(r.values.len());
+        });
+        roi_decode_ms = Some(ms);
+        roi_speedup = Some(decode_full_ms / ms.max(1e-9));
+    }
+
+    let raw_le = f32_slice_to_le_bytes(&values);
+    let zstd = zstd_baseline(&raw_le, label, warmup, rounds);
+    let zstd_bytes = zstd.as_ref().map(|z| z.bytes);
+    let ratio_vs_zstd = zstd_bytes.map(|zb| (zb as f64) / (sgp.len() as f64));
+    let zstd_decode_ms = zstd.map(|z| (z.decode_median_ms, z.timer));
+
+    Ok(DemBenchResult {
+        label: label.to_string(),
+        width,
+        height,
+        raw_bytes,
+        packed_bytes: sgp.len(),
+        ratio_vs_raw: (raw_bytes as f64) / (sgp.len() as f64),
+        zstd_bytes,
+        ratio_vs_zstd,
+        zstd_decode_ms,
+        l1_prefix_bytes: layout.frame0_l1_prefix_end,
+        l1_prefix_pct: layout.l1_preview_pct(),
+        encode_ms,
+        decode_full_ms,
+        decode_mb_s,
+        roi_size: roi_dims,
+        roi_decode_ms,
+        roi_speedup,
+        roi_bit_exact,
+        max_abs_err,
+    })
+}
+
+fn bench_flood_series(
+    width: u32,
+    height: u32,
+    frames: u32,
+    opts: MeasureOptions,
+) -> Result<SeriesBenchResult, String> {
+    let series = generate_synthetic_flood_series(width, height, frames);
+    let refs: Vec<&[f32]> = series.iter().map(|v| v.as_slice()).collect();
+    let raw_bytes = (width as usize) * (height as usize) * (frames as usize) * 4;
+    let spec = GridSpec {
+        width,
+        height,
+        origin_x_m: 0.0,
+        origin_y_m: 0.0,
+        cell_size_x_m: 2.0,
+        cell_size_y_m: 2.0,
+        origin_bottom_left: false,
+        nodata_bits: None,
+    };
+
+    let t_enc = Instant::now();
+    let sgp = encode_series(
+        &spec,
+        &refs,
+        ErrorBound::Abs(opts.error_bound),
+        opts.tile_size,
+        frames,
+    )
+    .map_err(|e| format!("flood series encode failed: {e}"))?;
+    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+    let mut max_abs_err = 0.0f32;
+    let mut decode_last_ms = 0.0f64;
+    for (idx, frame) in series.iter().enumerate() {
+        let t0 = Instant::now();
+        let dec = decode_frame(&sgp, idx as u32, DecodeLevel::L3Full)
+            .map_err(|e| format!("flood frame {idx} decode failed: {e}"))?;
+        if idx + 1 == series.len() {
+            decode_last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let err = compute_max_abs_err(frame, &dec.values, None)?;
+        if err > max_abs_err {
+            max_abs_err = err;
+        }
+    }
+
+    let mut raw_le = Vec::with_capacity(raw_bytes);
+    for frame in &series {
+        for &v in frame {
+            raw_le.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let zstd_bytes = zstd_compress_size(&raw_le, "flood");
+    let ratio_vs_zstd = zstd_bytes.map(|zb| (zb as f64) / (sgp.len() as f64));
+
+    Ok(SeriesBenchResult {
+        width,
+        height,
+        frames,
+        raw_bytes,
+        packed_bytes: sgp.len(),
+        ratio_vs_raw: (raw_bytes as f64) / (sgp.len() as f64),
+        zstd_bytes,
+        ratio_vs_zstd,
+        encode_ms,
+        decode_last_ms,
+        max_abs_err,
+    })
+}
+
+fn bench_recoil_overhead(payload_bytes: usize) -> Result<RecoilBenchResult, String> {
+    // Deterministic skewed geometric symbol distribution representative of STZ quantization residuals.
+    let mut payload = Vec::with_capacity(payload_bytes);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..payload_bytes {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = (state >> 48) as u16;
+        let sym: u8 = if r < 42000 {
+            128
+        } else if r < 54000 {
+            127
+        } else if r < 61000 {
+            129
+        } else if r < 63500 {
+            126
+        } else if r < 64800 {
+            130
+        } else {
+            (120u16 + (r % 17)) as u8
+        };
+        payload.push(sym);
+    }
+
+    let enc1 = encode_rans(&payload, 1).map_err(|e| format!("recoil 1-split encode: {e:?}"))?;
+    let enc16 = encode_rans(&payload, 16).map_err(|e| format!("recoil 16-split encode: {e:?}"))?;
+    let dec16 = decode_rans_with_workers(&enc16, payload.len(), 4)
+        .map_err(|e| format!("recoil 16-split decode: {e:?}"))?;
+    let workers_exact = dec16 == payload;
+
+    let overhead_pct = if enc1.is_empty() {
+        0.0
+    } else {
+        ((enc16.len() as f64) - (enc1.len() as f64)) * 100.0 / (enc1.len() as f64)
+    };
+
+    Ok(RecoilBenchResult {
+        payload_bytes,
+        split1_bytes: enc1.len(),
+        split16_bytes: enc16.len(),
+        overhead_pct,
+        workers_exact,
+    })
+}
+
+fn print_dem_result(r: &DemBenchResult, eb: f32) {
+    println!("=== measure {} ({}x{}, eb={} m) ===", r.label, r.width, r.height, eb);
+    println!("raw_f32_bytes {}", r.raw_bytes);
+    println!("sgp_bytes {}", r.packed_bytes);
+    println!("ratio_vs_raw {:.2}x", r.ratio_vs_raw);
+    match (r.zstd_bytes, r.ratio_vs_zstd) {
+        (Some(zb), Some(rz)) => {
+            println!("zstd19_bytes {zb}");
+            println!("ratio_vs_zstd19 {:.2}x", rz);
+            if let Some((ms, timer)) = r.zstd_decode_ms {
+                println!("zstd19_decode_median_ms {ms:.3}");
+                println!("zstd19_decode_timer {timer}");
+            }
+        }
+        _ => println!("zstd19 unavailable (zstd binary not found on PATH)"),
+    }
+    println!("l1_prefix_bytes {}", r.l1_prefix_bytes);
+    println!("l1_prefix_pct {:.2}%", r.l1_prefix_pct);
+    println!("encode_ms {:.3}", r.encode_ms);
+    println!("decode_full_median_ms {:.3}", r.decode_full_ms);
+    println!("decode_full_throughput_mb_s {:.2}", r.decode_mb_s);
+    if let (Some((rw, rh)), Some(rms), Some(sp)) = (r.roi_size, r.roi_decode_ms, r.roi_speedup) {
+        println!("roi_{rw}x{rh}_decode_median_ms {rms:.3}");
+        println!("roi_speedup_vs_full {:.2}x", sp);
+        println!("roi_bit_exact {}", r.roi_bit_exact);
+    }
+    println!("max_abs_err_m {:.9}", r.max_abs_err);
+    println!("error_bound_ok {}", r.max_abs_err <= eb);
+}
+
+fn print_series_result(r: &SeriesBenchResult, eb: f32) {
+    println!(
+        "=== measure flood_series ({}x{} x {} frames, I+P, eb={} m) ===",
+        r.width, r.height, r.frames, eb
+    );
+    println!("raw_f32_bytes {}", r.raw_bytes);
+    println!("sgp_bytes {}", r.packed_bytes);
+    println!("ratio_vs_raw {:.2}x", r.ratio_vs_raw);
+    match (r.zstd_bytes, r.ratio_vs_zstd) {
+        (Some(zb), Some(rz)) => {
+            println!("zstd19_bytes {zb}");
+            println!("ratio_vs_zstd19 {:.2}x", rz);
+        }
+        _ => println!("zstd19 unavailable"),
+    }
+    println!("encode_ms {:.3}", r.encode_ms);
+    println!("decode_last_frame_ms {:.3}", r.decode_last_ms);
+    println!("max_abs_err_m {:.9}", r.max_abs_err);
+    println!("error_bound_ok {}", r.max_abs_err <= eb);
+}
+
+fn print_recoil_result(r: &RecoilBenchResult) {
+    println!("=== measure recoil_splits (payload {} B) ===", r.payload_bytes);
+    println!("recoil_1split_bytes {}", r.split1_bytes);
+    println!("recoil_16split_bytes {}", r.split16_bytes);
+    println!("recoil_16split_overhead_pct {:.4}%", r.overhead_pct);
+    println!("recoil_4worker_exact {}", r.workers_exact);
+}
+
+fn check_gates(
+    dem1: &DemBenchResult,
+    dem2: &DemBenchResult,
+    series: &SeriesBenchResult,
+    recoil: &RecoilBenchResult,
+    opts: MeasureOptions,
+) -> Result<(), String> {
+    let mut failures: Vec<String> = Vec::new();
+
+    // Error bound strictness across all runs.
+    if dem1.max_abs_err > opts.error_bound {
+        failures.push(format!(
+            "{} max_abs_err {} > {}",
+            dem1.label, dem1.max_abs_err, opts.error_bound
+        ));
+    }
+    if dem2.max_abs_err > opts.error_bound {
+        failures.push(format!(
+            "{} max_abs_err {} > {}",
+            dem2.label, dem2.max_abs_err, opts.error_bound
+        ));
+    }
+    if series.max_abs_err > opts.error_bound {
+        failures.push(format!(
+            "flood_series max_abs_err {} > {}",
+            series.max_abs_err, opts.error_bound
+        ));
+    }
+    if !dem2.roi_bit_exact {
+        failures.push("ROI decode not bit-identical to full-frame crop".into());
+    }
+    if !recoil.workers_exact {
+        failures.push("Recoil multi-worker decode mismatch".into());
+    }
+
+    // Section 5.2 quantitative gates.
+    for dem in [dem1, dem2] {
+        if dem.ratio_vs_raw < 8.0 {
+            failures.push(format!(
+                "{} ratio_vs_raw {:.2}x < 8.00x",
+                dem.label, dem.ratio_vs_raw
+            ));
+        }
+        if let Some(rz) = dem.ratio_vs_zstd {
+            if rz < 2.5 {
+                failures.push(format!("{} ratio_vs_zstd19 {:.2}x < 2.50x", dem.label, rz));
+            }
+        }
+        if dem.l1_prefix_pct > 10.0 {
+            failures.push(format!(
+                "{} l1_prefix_pct {:.2}% > 10.00%",
+                dem.label, dem.l1_prefix_pct
+            ));
+        }
+    }
+
+    let best_mb_s = dem1.decode_mb_s.max(dem2.decode_mb_s);
+    if best_mb_s < 150.0 {
+        failures.push(format!(
+            "decode_full_throughput_mb_s {:.2} MB/s < 150.00 MB/s (dem1={:.2}, dem2={:.2})",
+            best_mb_s, dem1.decode_mb_s, dem2.decode_mb_s
+        ));
+    }
+
+    if let Some(sp) = dem2.roi_speedup {
+        if sp < 5.0 {
+            failures.push(format!("roi_speedup_vs_full {:.2}x < 5.00x", sp));
+        }
+    } else {
+        failures.push("ROI benchmark did not execute".into());
+    }
+
+    if recoil.overhead_pct > 0.25 {
+        failures.push(format!(
+            "recoil_16split_overhead_pct {:.4}% > 0.25%",
+            recoil.overhead_pct
+        ));
+    }
+
+    if failures.is_empty() {
+        println!("gates_status PASS");
+        Ok(())
+    } else {
+        println!("gates_status FAIL");
+        for f in &failures {
+            println!("gate_failure {f}");
+        }
+        Err(format!("{} benchmark gate(s) failed", failures.len()))
+    }
+}
+
+pub fn compute_max_abs_err(
+    reference: &[f32],
+    decoded: &[f32],
+    nodata_bits: Option<u32>,
+) -> Result<f32, String> {
+    if reference.len() != decoded.len() {
+        return Err(format!(
+            "length mismatch: reference {} vs decoded {}",
+            reference.len(),
+            decoded.len()
+        ));
+    }
+    let mut max_err = 0.0f32;
+    for (idx, (&r, &d)) in reference.iter().zip(decoded.iter()).enumerate() {
+        let ref_is_nodata = match nodata_bits {
+            Some(bits) => r.to_bits() == bits || (f32::from_bits(bits).is_nan() && r.is_nan()),
+            None => false,
+        };
+        if ref_is_nodata {
+            let expected = nodata_bits.unwrap();
+            if d.to_bits() != expected {
+                return Err(format!(
+                    "NoData bit mismatch at cell {idx}: expected 0x{expected:08x}, got 0x{:08x}",
+                    d.to_bits()
+                ));
+            }
+            continue;
+        }
+        if !d.is_finite() {
+            return Err(format!("non-finite decoded value at cell {idx}"));
+        }
+        let err = (r - d).abs();
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    Ok(max_err)
+}
+
+pub fn verify_roi_crop_exact(
+    full_values: &[f32],
+    full_width: u32,
+    roi: Roi,
+    roi_values: &[f32],
+) -> bool {
+    let expected_len = (roi.width as usize) * (roi.height as usize);
+    if roi_values.len() != expected_len {
+        return false;
+    }
+    let fw = full_width as usize;
+    let rw = roi.width as usize;
+    for ry in 0..(roi.height as usize) {
+        let src_row = ((roi.y as usize) + ry) * fw + (roi.x as usize);
+        let dst_row = ry * rw;
+        for rx in 0..rw {
+            if full_values[src_row + rx].to_bits() != roi_values[dst_row + rx].to_bits() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn f32_slice_to_le_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn median_ms(warmup: usize, rounds: usize, mut f: impl FnMut()) -> f64 {
+    for _ in 0..warmup {
+        f();
+    }
+    let mut ts = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        f();
+        ts.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    ts[rounds / 2]
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("sub-gridpack-{}-{seq}-{tag}.{ext}", process::id()))
+}
+
+struct ZstdResult {
+    bytes: usize,
+    decode_median_ms: f64,
+    timer: &'static str,
+}
+
+fn which_zstd() -> Option<String> {
+    if Command::new("zstd")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some()
+    {
+        Some("zstd".into())
+    } else {
+        None
+    }
+}
+
+fn zstd_compress_size(data: &[u8], tag: &str) -> Option<usize> {
+    let zstd = which_zstd()?;
+    let tmp = TempFileGuard(unique_temp_path(tag, "zst"));
+    let mut child = Command::new(&zstd)
+        .args(["-19", "-q", "-f", "-o"])
+        .arg(&tmp.0)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(data).ok()?;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(fs::metadata(&tmp.0).ok()?.len() as usize)
+}
+
+fn zstd_baseline(data: &[u8], tag: &str, warmup: usize, rounds: usize) -> Option<ZstdResult> {
+    let zstd = which_zstd()?;
+    let tmp = TempFileGuard(unique_temp_path(tag, "zst"));
+    let mut child = Command::new(&zstd)
+        .args(["-19", "-q", "-f", "-o"])
+        .arg(&tmp.0)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(data).ok()?;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let zbytes = fs::metadata(&tmp.0).ok()?.len() as usize;
+    let (decode_median_ms, timer) = match time_zstd_python(&tmp.0, warmup, rounds) {
+        Some(ms) => (ms, "python3-zstandard-in-memory"),
+        None => (
+            time_zstd_cli(&zstd, &tmp.0, warmup, rounds)?,
+            "zstd-cli-decompress-with-spawn",
+        ),
+    };
+    Some(ZstdResult {
+        bytes: zbytes,
+        decode_median_ms,
+        timer,
+    })
+}
+
+fn time_zstd_python(zst_path: &Path, warmup: usize, rounds: usize) -> Option<f64> {
+    let script = format!(
+        "import sys, time, zstandard\n\
+         comp = open(sys.argv[1], 'rb').read()\n\
+         d = zstandard.ZstdDecompressor()\n\
+         for _ in range({warmup}): d.decompress(comp)\n\
+         ts = []\n\
+         for _ in range({rounds}):\n\
+             t = time.perf_counter(); d.decompress(comp); ts.append((time.perf_counter() - t) * 1000.0)\n\
+         ts.sort(); print(ts[len(ts) // 2])\n"
+    );
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(&script)
+        .arg(zst_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ms: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    if ms.is_finite() && ms >= 0.0 {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+fn time_zstd_cli(zstd: &str, zst_path: &Path, warmup: usize, rounds: usize) -> Option<f64> {
+    let ok = Command::new(zstd)
+        .args(["-dq", "-c"])
+        .arg(zst_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?
+        .success();
+    if !ok {
+        return None;
+    }
+    let ms = median_ms(warmup, rounds, || {
+        let status = Command::new(zstd)
+            .args(["-dq", "-c"])
+            .arg(zst_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("zstd decompress");
+        assert!(status.success(), "zstd decompress failed");
+    });
+    Some(ms)
+}

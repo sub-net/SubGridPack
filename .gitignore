@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 *.partial
+*.sgp
+*.raw
+*.zst

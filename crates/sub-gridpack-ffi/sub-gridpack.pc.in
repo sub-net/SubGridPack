@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-gridpack
+Description: SubGridPack C99 2D scientific raster codec
+URL: https://git.exil.es/algo/SubGridPack
+Version: @VERSION@
+Libs: -L${libdir} -lsub_gridpack
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

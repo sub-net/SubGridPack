@@ -1,0 +1,742 @@
+//! Integration, property, orientation, lossless, time-series, and adversarial tests
+//! for `sub-gridpack-core` (`SGP1`).
+
+use sub_gridpack_core::crc32c::crc32c;
+use sub_gridpack_core::format::{
+    inspect_frame_levels, read_frame_directory, ERROR_MODE_ABS, ERROR_MODE_LOSSLESS,
+    FLAG_ORIGIN_BOTTOM_LEFT, FRAME_KIND_DELTA_PREV, FRAME_KIND_KEYFRAME, HEADER_LEN,
+};
+use sub_gridpack_core::{
+    decode_frame, decode_roi, encode_grid, encode_series, read_header, DecodeLevel, ErrorBound,
+    GridError, GridSpec, Roi,
+};
+
+fn base_spec(width: u32, height: u32) -> GridSpec {
+    GridSpec {
+        width,
+        height,
+        origin_x_m: 500_000.0,
+        origin_y_m: 5_200_000.0,
+        cell_size_x_m: 1.0,
+        cell_size_y_m: 1.0,
+        origin_bottom_left: false,
+        nodata_bits: None,
+    }
+}
+
+/// Deterministic smooth multi-octave synthetic terrain elevation field (in meters).
+fn synth_terrain(width: usize, height: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let fy = y as f64 / 64.0;
+        for x in 0..width {
+            let fx = x as f64 / 64.0;
+            let elev = 250.0
+                + 85.0 * (fx * 0.7).sin() * (fy * 0.6).cos()
+                + 30.0 * ((fx * 1.9 + fy * 1.1).sin())
+                + 12.0 * ((fx * 3.7 - fy * 2.3).cos())
+                + 3.5 * ((fx * 7.1 + fy * 5.9).sin())
+                + 0.15 * (x as f64)
+                - 0.08 * (y as f64);
+            out.push(elev as f32);
+        }
+    }
+    out
+}
+
+fn assert_error_bound(orig: &[f32], dec: &[f32], eb: f32, nodata_bits: Option<u32>) {
+    assert_eq!(orig.len(), dec.len());
+    let nd_is_nan = nodata_bits.is_some_and(|b| f32::from_bits(b).is_nan());
+    for (idx, (&a, &b)) in orig.iter().zip(dec.iter()).enumerate() {
+        if let Some(nd) = nodata_bits {
+            let a_nd = (nd_is_nan && a.is_nan()) || a.to_bits() == nd;
+            if a_nd {
+                assert_eq!(
+                    b.to_bits(),
+                    nd,
+                    "NoData sentinel mismatch at cell {idx}: got 0x{:08x}, expected 0x{nd:08x}",
+                    b.to_bits()
+                );
+                continue;
+            }
+        }
+        assert!(b.is_finite(), "non-finite decoded sample at cell {idx}");
+        let err = (f64::from(a) - f64::from(b)).abs();
+        assert!(
+            err <= f64::from(eb),
+            "error bound violated at cell {idx}: orig={a}, dec={b}, err={err} > eb={eb}"
+        );
+    }
+}
+
+fn crop_level(grid: &[f32], grid_w: u32, roi: Roi) -> Vec<f32> {
+    let mut out = Vec::with_capacity((roi.width * roi.height) as usize);
+    for dy in 0..roi.height {
+        let row = ((roi.y + dy) * grid_w + roi.x) as usize;
+        out.extend_from_slice(&grid[row..row + roi.width as usize]);
+    }
+    out
+}
+
+#[test]
+fn error_bound_smooth_terrain_and_edge_tiles() {
+    for &(w, h, tile_size, eb) in &[
+        (256u32, 256u32, 128u32, 1e-3f32),
+        (300, 211, 128, 1e-3),
+        (193, 129, 64, 5e-4),
+        (260, 257, 256, 1e-2),
+        (1, 1, 64, 1e-3),
+        (2, 3, 64, 1e-3),
+        (7, 5, 64, 1e-4),
+        (17, 19, 128, 1e-3),
+    ] {
+        let spec = base_spec(w, h);
+        let data = synth_terrain(w as usize, h as usize);
+        let sgp = encode_grid(&spec, &data, ErrorBound::Abs(eb), tile_size).unwrap();
+        let hdr = read_header(&sgp).unwrap();
+        assert_eq!(hdr.width, w);
+        assert_eq!(hdr.height, h);
+        assert_eq!(hdr.tile_size(), tile_size);
+        assert_eq!(hdr.error_mode, ERROR_MODE_ABS);
+
+        let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+        assert_eq!(dec.width, w);
+        assert_eq!(dec.height, h);
+        assert_error_bound(&data, &dec.values, eb, None);
+
+        // L1 coarse preview respects coarse preview bound (120 * eb); L2 respects 0.75 * eb.
+        let l1 = decode_frame(&sgp, 0, DecodeLevel::L1Coarse).unwrap();
+        assert_eq!(l1.width, w.div_ceil(4));
+        assert_eq!(l1.height, h.div_ceil(4));
+        for ly in 0..l1.height {
+            for lx in 0..l1.width {
+                let orig = data[(ly * 4 * w + lx * 4) as usize];
+                let got = l1.values[(ly * l1.width + lx) as usize];
+                assert!((f64::from(orig) - f64::from(got)).abs() <= f64::from(eb) * 120.0);
+            }
+        }
+
+        let l2 = decode_frame(&sgp, 0, DecodeLevel::L2Mid).unwrap();
+        assert_eq!(l2.width, w.div_ceil(2));
+        assert_eq!(l2.height, h.div_ceil(2));
+        for ly in 0..l2.height {
+            for lx in 0..l2.width {
+                let orig = data[(ly * 2 * w + lx * 2) as usize];
+                let got = l2.values[(ly * l2.width + lx) as usize];
+                assert!((f64::from(orig) - f64::from(got)).abs() <= f64::from(eb) * 0.75);
+            }
+        }
+    }
+}
+
+#[test]
+fn error_bound_cliffs_plateaus_checkerboard_and_extremes() {
+    let w = 160u32;
+    let h = 144u32;
+    let n = (w * h) as usize;
+    let spec = base_spec(w, h);
+
+    // 1. Sharp cliff discontinuity (500 m vertical drop along diagonal)
+    let mut cliffs = vec![0.0f32; n];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            cliffs[y * w as usize + x] = if x + y < 140 {
+                120.0 + 0.05 * x as f32
+            } else {
+                620.0 - 0.03 * y as f32
+            };
+        }
+    }
+    let sgp = encode_grid(&spec, &cliffs, ErrorBound::Abs(1e-3), 64).unwrap();
+    let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+    assert_error_bound(&cliffs, &dec.values, 1e-3, None);
+
+    // 2. Constant plateau in both ABS and REL modes
+    let plateau = vec![42.125f32; n];
+    for bound in [ErrorBound::Abs(1e-4), ErrorBound::Rel(1e-3)] {
+        let sgp = encode_grid(&spec, &plateau, bound, 128).unwrap();
+        let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+        assert_error_bound(&plateau, &dec.values, 1e-4, None);
+    }
+
+    // 3. High-frequency checkerboard + pseudo-random noise (stresses ext_q and outliers)
+    let mut noise = Vec::with_capacity(n);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = ((state >> 33) as f32) / (u32::MAX as f32) * 200.0 - 100.0;
+            let cb = if (x ^ y) & 1 == 0 { 50.0 } else { -50.0 };
+            noise.push(cb + r);
+        }
+    }
+    let sgp = encode_grid(&spec, &noise, ErrorBound::Abs(1e-2), 64).unwrap();
+    let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+    assert_error_bound(&noise, &dec.values, 1e-2, None);
+
+    // 4. Extreme magnitudes where f32 ULP > eb (must trigger exact outlier fallback)
+    let mut extremes = vec![0.0f32; n];
+    for (i, slot) in extremes.iter_mut().enumerate() {
+        *slot = match i % 5 {
+            0 => 1.0e8 + (i as f32) * 8.0,
+            1 => -2.5e7,
+            2 => 1.0e-7 * (i as f32),
+            3 => 0.0,
+            _ => -1.5e-6,
+        };
+    }
+    let sgp = encode_grid(&spec, &extremes, ErrorBound::Abs(1e-3), 64).unwrap();
+    let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+    assert_error_bound(&extremes, &dec.values, 1e-3, None);
+}
+
+#[test]
+fn error_bound_rel_mode_and_nodata_masks() {
+    let w = 200u32;
+    let h = 150u32;
+    let mut data = synth_terrain(w as usize, h as usize);
+
+    // Sparse + block + all-NoData corner tiles using both NaN and finite (-9999.0) sentinels.
+    for nd_bits in [0x7FC0_0000u32, (-9999.0f32).to_bits()] {
+        let nd_val = f32::from_bits(nd_bits);
+        let mut masked = data.clone();
+        // Border NoData + interior diagonal NoData + one entire 64x64 tile all-NoData
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if x < 5
+                    || y >= 145
+                    || (x == y && x % 3 == 0)
+                    || ((128..192).contains(&x) && y < 64)
+                {
+                    masked[y * w as usize + x] = nd_val;
+                }
+            }
+        }
+        let mut spec = base_spec(w, h);
+        spec.nodata_bits = Some(nd_bits);
+
+        let sgp = encode_grid(&spec, &masked, ErrorBound::Abs(1e-3), 64).unwrap();
+        let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+        assert_eq!(dec.nodata_bits, Some(nd_bits));
+        assert_error_bound(&masked, &dec.values, 1e-3, Some(nd_bits));
+
+        // Verify REL mode error bound against valid value range.
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let nd_is_nan = f32::from_bits(nd_bits).is_nan();
+        for &v in &masked {
+            if (nd_is_nan && v.is_nan()) || v.to_bits() == nd_bits {
+                continue;
+            }
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let rel = 1e-4f32;
+        let expected_eb = ((f64::from(max_v) - f64::from(min_v)) * f64::from(rel)) as f32;
+        let sgp_rel = encode_grid(&spec, &masked, ErrorBound::Rel(rel), 64).unwrap();
+        let dec_rel = decode_frame(&sgp_rel, 0, DecodeLevel::L3Full).unwrap();
+        assert_error_bound(&masked, &dec_rel.values, expected_eb, Some(nd_bits));
+
+        // Verify ROI with NoData is bit-identical to full decode crop across all 3 levels.
+        for (level, roi) in [
+            (DecodeLevel::L3Full, Roi { x: 60, y: 50, width: 85, height: 70 }),
+            (DecodeLevel::L2Mid, Roi { x: 25, y: 20, width: 50, height: 40 }),
+            (DecodeLevel::L1Coarse, Roi { x: 10, y: 8, width: 28, height: 22 }),
+        ] {
+            let full = decode_frame(&sgp, 0, level).unwrap();
+            let sub = decode_roi(&sgp, 0, roi, level).unwrap();
+            let cropped = crop_level(&full.values, full.width, roi);
+            assert_eq!(sub.values.len(), cropped.len());
+            for (i, (&a, &b)) in sub.values.iter().zip(cropped.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "NoData ROI mismatch at {i} ({level:?})");
+            }
+        }
+    }
+    data[0] = 0.0;
+}
+
+#[test]
+fn progressive_roi_equivalence_and_asymmetric_orientation_landmarks() {
+    let w = 260u32;
+    let h = 200u32;
+    let eb = 1e-3f32;
+
+    // 4 asymmetric landmarks at stride-4 coordinates so they are directly testable at L1, L2, L3.
+    let landmarks: [(u32, u32, f32); 4] = [
+        (12, 8, 912.5),
+        (240, 20, -340.25),
+        (44, 180, 1520.75),
+        (228, 188, 42.125),
+    ];
+
+    for &origin_bottom_left in &[false, true] {
+        let mut spec = base_spec(w, h);
+        spec.origin_bottom_left = origin_bottom_left;
+        spec.cell_size_x_m = 2.0;
+        spec.cell_size_y_m = 2.5;
+
+        let mut data = synth_terrain(w as usize, h as usize);
+        for &(lx, ly, val) in &landmarks {
+            data[(ly * w + lx) as usize] = val;
+        }
+
+        let sgp = encode_grid(&spec, &data, ErrorBound::Abs(eb), 128).unwrap();
+        let hdr = read_header(&sgp).unwrap();
+        assert_eq!(hdr.origin_bottom_left(), origin_bottom_left);
+        assert_eq!(
+            (hdr.flags & FLAG_ORIGIN_BOTTOM_LEFT) != 0,
+            origin_bottom_left
+        );
+
+        // Verify full decode at all 3 levels preserves every landmark within level bound.
+        for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+            let s = level.stride();
+            let full = decode_frame(&sgp, 0, level).unwrap();
+            assert_eq!(full.origin_bottom_left, origin_bottom_left);
+            assert_eq!(full.cell_size_x_m, spec.cell_size_x_m * s as f32);
+            assert_eq!(full.cell_size_y_m, spec.cell_size_y_m * s as f32);
+
+            let level_eb = match level {
+                DecodeLevel::L1Coarse => eb * 120.0,
+                DecodeLevel::L2Mid => eb * 0.75,
+                DecodeLevel::L3Full => eb,
+            };
+            for &(lx, ly, expected) in &landmarks {
+                let got = full.values[((ly / s) * full.width + (lx / s)) as usize];
+                assert!(
+                    (got - expected).abs() <= level_eb,
+                    "landmark ({lx},{ly}) mismatch at {level:?} (bottom_left={origin_bottom_left}): got {got}, expected {expected}"
+                );
+            }
+
+            // Test multiple ROIs: cross-tile interior + right/bottom edges covering landmarks.
+            let rois = match level {
+                DecodeLevel::L3Full => vec![
+                    Roi { x: 8, y: 4, width: 244, height: 192 },
+                    Roi { x: 100, y: 90, width: 160, height: 110 },
+                    Roi { x: 0, y: 0, width: 60, height: 190 },
+                ],
+                DecodeLevel::L2Mid => vec![
+                    Roi { x: 4, y: 2, width: 122, height: 96 },
+                    Roi { x: 50, y: 45, width: 80, height: 55 },
+                ],
+                DecodeLevel::L1Coarse => vec![
+                    Roi { x: 2, y: 1, width: 61, height: 48 },
+                    Roi { x: 20, y: 10, width: 45, height: 40 },
+                ],
+            };
+
+            for roi in rois {
+                let sub = decode_roi(&sgp, 0, roi, level).unwrap();
+                assert_eq!(sub.width, roi.width);
+                assert_eq!(sub.height, roi.height);
+                assert_eq!(sub.origin_bottom_left, origin_bottom_left);
+
+                // Check spatial origin shift sign matches orientation contract.
+                let expected_ox = spec.origin_x_m + f64::from(roi.x) * f64::from(full.cell_size_x_m);
+                let expected_oy = if origin_bottom_left {
+                    spec.origin_y_m + f64::from(roi.y) * f64::from(full.cell_size_y_m)
+                } else {
+                    spec.origin_y_m - f64::from(roi.y) * f64::from(full.cell_size_y_m)
+                };
+                assert!((sub.origin_x_m - expected_ox).abs() < 1e-6);
+                assert!((sub.origin_y_m - expected_oy).abs() < 1e-6);
+
+                // Bit-identical to cropping full decode.
+                let cropped = crop_level(&full.values, full.width, roi);
+                assert_eq!(sub.values.len(), cropped.len());
+                for (i, (&a, &b)) in sub.values.iter().zip(cropped.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "ROI not bit-identical at idx {i} ({level:?}, {roi:?})"
+                    );
+                }
+
+                // Verify every landmark inside this ROI directly.
+                for &(lx, ly, expected) in &landmarks {
+                    let rx = lx / s;
+                    let ry = ly / s;
+                    if rx >= roi.x
+                        && rx < roi.x + roi.width
+                        && ry >= roi.y
+                        && ry < roi.y + roi.height
+                    {
+                        let got = sub.values[((ry - roi.y) * sub.width + (rx - roi.x)) as usize];
+                        assert!(
+                            (got - expected).abs() <= level_eb,
+                            "ROI landmark ({lx},{ly}) mismatch: got {got}, expected {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lossless_bit_exact_including_neg_zero_and_subnormals() {
+    let w = 135u32;
+    let h = 131u32;
+    let mut data = synth_terrain(w as usize, h as usize);
+    // Inject special finite IEEE-754 bit patterns across tile boundaries and sub-lattices.
+    let specials: [u32; 10] = [
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // smallest positive subnormal
+        0x8000_0001, // smallest negative subnormal
+        0x007F_FFFF, // largest positive subnormal
+        0x807F_FFFF, // largest negative subnormal
+        f32::MIN_POSITIVE.to_bits(),
+        (-f32::MIN_POSITIVE).to_bits(),
+        f32::MAX.to_bits(),
+        f32::MIN.to_bits(),
+    ];
+    for (idx, &bits) in specials.iter().enumerate() {
+        // Place on L1, L2, L3 positions and across tile boundaries
+        data[idx] = f32::from_bits(bits);
+        data[127 * w as usize + idx] = f32::from_bits(bits);
+        data[128 * w as usize + 128 + (idx % 7)] = f32::from_bits(bits);
+    }
+
+    let spec = base_spec(w, h);
+    for bound in [
+        ErrorBound::Lossless,
+        ErrorBound::Abs(0.0),
+        ErrorBound::Rel(0.0),
+    ] {
+        let sgp = encode_grid(&spec, &data, bound, 128).unwrap();
+        let hdr = read_header(&sgp).unwrap();
+        assert!(hdr.is_lossless());
+        assert_eq!(hdr.error_mode, ERROR_MODE_LOSSLESS);
+
+        let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+        for (i, (&orig, &got)) in data.iter().zip(dec.values.iter()).enumerate() {
+            assert_eq!(
+                orig.to_bits(),
+                got.to_bits(),
+                "lossless bit mismatch at {i}: orig=0x{:08x}, got=0x{:08x}",
+                orig.to_bits(),
+                got.to_bits()
+            );
+        }
+
+        // ROI bit-identity in lossless mode
+        let roi = Roi {
+            x: 120,
+            y: 120,
+            width: 15,
+            height: 11,
+        };
+        let sub = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full).unwrap();
+        let cropped = crop_level(&dec.values, dec.width, roi);
+        for (i, (&a, &b)) in sub.values.iter().zip(cropped.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "lossless ROI mismatch at {i}");
+        }
+    }
+}
+
+#[test]
+fn time_series_i_and_p_frames_drift_free_and_roi() {
+    let w = 160u32;
+    let h = 140u32;
+    let eb = 1e-3f32;
+    let nd_bits = 0x7FC0_0000u32;
+    let mut spec = base_spec(w, h);
+    spec.nodata_bits = Some(nd_bits);
+
+    // 10-frame synthetic evolving depth wave with static NoData border
+    let mut owned_frames: Vec<Vec<f32>> = Vec::new();
+    for t in 0..10usize {
+        let mut frame = vec![0.0f32; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if x < 4 || y < 4 {
+                    frame[y * w as usize + x] = f32::from_bits(nd_bits);
+                } else {
+                    let dx = (x as f64 - (35.0 + t as f64 * 8.0)) / 24.0;
+                    let dy = (y as f64 - 70.0) / 28.0;
+                    let wave = 2.5 * (-(dx * dx + dy * dy)).exp()
+                        + 0.02 * (t as f64) * ((x as f64 * 0.05).sin());
+                    frame[y * w as usize + x] = wave.max(0.0) as f32;
+                }
+            }
+        }
+        owned_frames.push(frame);
+    }
+    let refs: Vec<&[f32]> = owned_frames.iter().map(Vec::as_slice).collect();
+
+    let sgp = encode_series(&spec, &refs, ErrorBound::Abs(eb), 64, 4).unwrap();
+    let hdr = read_header(&sgp).unwrap();
+    assert!(hdr.is_time_series());
+    assert_eq!(hdr.frame_count, 10);
+
+    let dir = read_frame_directory(&sgp).unwrap();
+    assert_eq!(dir.len(), 10);
+    for (i, entry) in dir.iter().enumerate() {
+        let expected_kind = if i % 4 == 0 {
+            FRAME_KIND_KEYFRAME
+        } else {
+            FRAME_KIND_DELTA_PREV
+        };
+        assert_eq!(entry.frame_kind, expected_kind);
+    }
+
+    let roi_l3 = Roi {
+        x: 50,
+        y: 50,
+        width: 75,
+        height: 60,
+    };
+    let roi_l1 = Roi {
+        x: 10,
+        y: 10,
+        width: 20,
+        height: 18,
+    };
+    for (f, orig) in owned_frames.iter().enumerate() {
+        let full = decode_frame(&sgp, f as u32, DecodeLevel::L3Full).unwrap();
+        assert_error_bound(orig, &full.values, eb, Some(nd_bits));
+
+        // ROI bit-identical on both I-frames and P-frames at L3 and L1
+        let sub_l3 = decode_roi(&sgp, f as u32, roi_l3, DecodeLevel::L3Full).unwrap();
+        let crop_l3 = crop_level(&full.values, full.width, roi_l3);
+        for (i, (&a, &b)) in sub_l3.values.iter().zip(crop_l3.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "frame {f} L3 ROI mismatch at {i}");
+        }
+
+        let full_l1 = decode_frame(&sgp, f as u32, DecodeLevel::L1Coarse).unwrap();
+        let sub_l1 = decode_roi(&sgp, f as u32, roi_l1, DecodeLevel::L1Coarse).unwrap();
+        let crop_l1 = crop_level(&full_l1.values, full_l1.width, roi_l1);
+        for (i, (&a, &b)) in sub_l1.values.iter().zip(crop_l1.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "frame {f} L1 ROI mismatch at {i}");
+        }
+    }
+
+    // Also test lossless multi-frame P-frames (keyframe_interval = 0)
+    let sgp_ll = encode_series(&spec, &refs[..4], ErrorBound::Lossless, 64, 0).unwrap();
+    for (f, orig) in owned_frames[..4].iter().enumerate() {
+        let dec = decode_frame(&sgp_ll, f as u32, DecodeLevel::L3Full).unwrap();
+        for (i, (&a, &b)) in orig.iter().zip(dec.values.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "lossless series mismatch frame {f} cell {i}");
+        }
+    }
+}
+
+#[test]
+fn l1_prefix_ratio_and_compression_on_512_dem() {
+    let w = 512u32;
+    let h = 512u32;
+    let spec = base_spec(w, h);
+    // Realistic multi-octave DEM with 1/f^2.2 amplitude decay down to ~18 m wavelength
+    let mut data = Vec::with_capacity((w * h) as usize);
+    let tau = core::f64::consts::TAU;
+    for y in 0..h as usize {
+        let yf = y as f64;
+        for x in 0..w as usize {
+            let xf = x as f64;
+            let base = 420.0 + 0.18 * xf - 0.12 * yf;
+            let oct1 = 115.0 * (tau * (0.866 * xf + 0.5 * yf) / 720.0).sin()
+                * (tau * (-0.5 * xf + 0.866 * yf) / 640.0).cos();
+            let oct2 = 48.0 * (tau * (0.707 * xf - 0.707 * yf) / 340.0 + 0.7).sin()
+                * (tau * (0.707 * xf + 0.707 * yf) / 310.0 + 0.3).cos();
+            let oct3 = 16.5 * (tau * xf / 160.0 + 1.4).sin() + 12.0 * (tau * yf / 145.0).cos();
+            let oct4 = 4.2 * (tau * xf / 78.0 + 0.4).sin() * (tau * yf / 72.0 + 1.1).cos();
+            let oct5 = 0.95 * (tau * (xf + 0.6 * yf) / 38.0).sin()
+                + 0.65 * (tau * (0.4 * xf - yf) / 34.0).cos();
+            let oct6 = 0.14 * (tau * (xf - 0.3 * yf) / 18.0).sin();
+            data.push((base + oct1 + oct2 + oct3 + oct4 + oct5 + oct6) as f32);
+        }
+    }
+    let sgp = encode_grid(&spec, &data, ErrorBound::Abs(1e-3), 128).unwrap();
+
+    let raw_bytes = (w * h * 4) as f64;
+    let ratio = raw_bytes / (sgp.len() as f64);
+    let summary = inspect_frame_levels(&sgp, 0).unwrap();
+    let l1_prefix_pct = (summary.l1_prefix_end as f64) * 100.0 / (sgp.len() as f64);
+
+    assert!(
+        ratio >= 8.0,
+        "expected >= 8x compression on 512x512 DEM, got {ratio:.2}x ({} bytes)",
+        sgp.len()
+    );
+    assert!(
+        l1_prefix_pct <= 10.0,
+        "expected L1 prefix <= 10% of total size, got {l1_prefix_pct:.2}% ({} / {} bytes)",
+        summary.l1_prefix_end,
+        sgp.len()
+    );
+}
+
+#[test]
+fn adversarial_headers_streams_and_non_finite_rejection() {
+    let spec = base_spec(64, 64);
+    let mut data = synth_terrain(64, 64);
+
+    // 1. Non-finite inputs without NoData sentinel must fail cleanly
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        data[123] = bad;
+        assert_eq!(
+            encode_grid(&spec, &data, ErrorBound::Abs(1e-3), 64),
+            Err(GridError::NonFiniteInput)
+        );
+        assert_eq!(
+            encode_grid(&spec, &data, ErrorBound::Lossless, 64),
+            Err(GridError::NonFiniteInput)
+        );
+    }
+    data[123] = 100.0;
+
+    // 2. Invalid encode parameters
+    assert_eq!(
+        encode_grid(&spec, &data, ErrorBound::Abs(-1.0), 64),
+        Err(GridError::InvalidErrorBound)
+    );
+    assert_eq!(
+        encode_grid(&spec, &data, ErrorBound::Abs(f32::NAN), 64),
+        Err(GridError::InvalidErrorBound)
+    );
+    assert_eq!(
+        encode_grid(&spec, &data, ErrorBound::Rel(-0.01), 64),
+        Err(GridError::InvalidErrorBound)
+    );
+    assert_eq!(
+        encode_grid(&spec, &data, ErrorBound::Abs(1e-3), 32),
+        Err(GridError::InvalidTileSize(32))
+    );
+    assert_eq!(
+        encode_grid(&spec, &data[..10], ErrorBound::Abs(1e-3), 64),
+        Err(GridError::InputLengthMismatch {
+            expected: 4096,
+            actual: 10
+        })
+    );
+
+    let valid = encode_grid(&spec, &data, ErrorBound::Abs(1e-3), 64).unwrap();
+
+    // 3. Truncated files at every boundary up to valid.len() - 1
+    for trunc in [0, 1, 4, 32, 63, 64, 70, 79, 80, 95, valid.len() - 1] {
+        assert!(
+            decode_frame(&valid[..trunc], 0, DecodeLevel::L3Full).is_err(),
+            "expected error for truncated length {trunc}"
+        );
+    }
+
+    // 4. Bad magic & version
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(read_header(&bad_magic), Err(GridError::InvalidMagic));
+
+    let mut bad_ver = valid.clone();
+    bad_ver[4] = 99;
+    assert_eq!(read_header(&bad_ver), Err(GridError::UnsupportedVersion(99)));
+
+    // 5. Header CRC mismatch on single bit flip
+    let mut bad_crc = valid.clone();
+    bad_crc[10] ^= 0x01;
+    assert!(matches!(
+        read_header(&bad_crc),
+        Err(GridError::HeaderCrcMismatch { .. })
+    ));
+
+    // Helper: mutate header [0..60] and recompute valid CRC32C
+    let with_recomputed_crc = |mutate: &dyn Fn(&mut [u8])| {
+        let mut buf = valid.clone();
+        mutate(&mut buf);
+        let crc = crc32c(&buf[0..60]);
+        buf[60..64].copy_from_slice(&crc.to_le_bytes());
+        buf
+    };
+
+    // 6. Allocation bomb: width * height > MAX_CELLS and u32 overflow
+    let bomb1 = with_recomputed_crc(&|b| {
+        b[8..12].copy_from_slice(&32768u32.to_le_bytes());
+        b[12..16].copy_from_slice(&32768u32.to_le_bytes());
+    });
+    assert_eq!(read_header(&bomb1), Err(GridError::DimensionsOverflow));
+
+    let bomb2 = with_recomputed_crc(&|b| {
+        b[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    });
+    assert_eq!(read_header(&bomb2), Err(GridError::DimensionsOverflow));
+
+    let zero_dim = with_recomputed_crc(&|b| {
+        b[8..12].copy_from_slice(&0u32.to_le_bytes());
+    });
+    assert!(matches!(
+        read_header(&zero_dim),
+        Err(GridError::InvalidDimensions { .. })
+    ));
+
+    let bad_shift = with_recomputed_crc(&|b| {
+        b[7] = 12;
+    });
+    assert!(matches!(
+        read_header(&bad_shift),
+        Err(GridError::InvalidTileSize(_))
+    ));
+
+    let bad_mode = with_recomputed_crc(&|b| {
+        b[6] = 9;
+    });
+    assert_eq!(read_header(&bad_mode), Err(GridError::InvalidErrorMode(9)));
+
+    let bad_tile_cols = with_recomputed_crc(&|b| {
+        b[52..56].copy_from_slice(&999u32.to_le_bytes());
+    });
+    assert_eq!(read_header(&bad_tile_cols), Err(GridError::InvalidTileTable));
+
+    let bad_cell = with_recomputed_crc(&|b| {
+        b[40..44].copy_from_slice(&(-1.0f32).to_le_bytes());
+    });
+    assert_eq!(read_header(&bad_cell), Err(GridError::InvalidCellSize));
+
+    // 7. Out-of-bounds frame directory & P-frame at frame 0
+    let mut bad_dir = valid.clone();
+    bad_dir[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(&999_999u64.to_le_bytes());
+    assert!(decode_frame(&bad_dir, 0, DecodeLevel::L3Full).is_err());
+
+    let mut bad_kind = valid.clone();
+    bad_kind[HEADER_LEN + 12] = FRAME_KIND_DELTA_PREV;
+    assert_eq!(
+        decode_frame(&bad_kind, 0, DecodeLevel::L3Full),
+        Err(GridError::InvalidFrameKind(FRAME_KIND_DELTA_PREV))
+    );
+
+    // 8. Corrupted tile offset in Tile Index Table
+    let mut bad_tile = valid.clone();
+    let frame_start = HEADER_LEN + 16;
+    bad_tile[frame_start..frame_start + 4].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+    assert_eq!(
+        decode_frame(&bad_tile, 0, DecodeLevel::L3Full),
+        Err(GridError::InvalidTileTable)
+    );
+
+    // 9. Invalid ROI bounds & frame out of bounds
+    assert_eq!(
+        decode_frame(&valid, 1, DecodeLevel::L3Full),
+        Err(GridError::FrameOutOfBounds {
+            frame_idx: 1,
+            frame_count: 1
+        })
+    );
+    for bad_roi in [
+        Roi { x: 0, y: 0, width: 0, height: 10 },
+        Roi { x: 0, y: 0, width: 10, height: 0 },
+        Roi { x: 60, y: 0, width: 10, height: 10 },
+        Roi { x: u32::MAX, y: 0, width: 1, height: 1 },
+    ] {
+        assert_eq!(
+            decode_roi(&valid, 0, bad_roi, DecodeLevel::L3Full),
+            Err(GridError::InvalidRoi)
+        );
+    }
+
+    // 10. Systematic byte-corruption sweep over payload (must never panic or OOM)
+    for pos in (frame_start + 16)..valid.len() {
+        let mut mutated = valid.clone();
+        mutated[pos] ^= 0xFF;
+        let _ = decode_frame(&mutated, 0, DecodeLevel::L3Full);
+    }
+}

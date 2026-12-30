@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-gridpack-core",
+    "crates/sub-gridpack-cli",
+    "crates/sub-gridpack-ffi",
+    "crates/sub-gridpack-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubGridPack"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubGridPack contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subgridpack-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo check --locked (host, wasm32, bare-metal)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked -p sub-gridpack-core
+          cargo check --locked -p sub-gridpack-cli
+          cargo check --locked -p sub-gridpack-ffi
+          cargo check --locked -p sub-gridpack-wasm
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          case "${targets}" in
+            *wasm32-unknown-unknown*)
+              cargo check --locked -p sub-gridpack-core --target wasm32-unknown-unknown
+              cargo check --locked -p sub-gridpack-wasm --target wasm32-unknown-unknown
+              ;;
+          esac
+          case "${targets}" in
+            *x86_64-unknown-none*)
+              cargo check --locked -p sub-gridpack-core --target x86_64-unknown-none
+              ;;
+          esac
+      - name: cargo clippy --locked
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo test --locked --workspace
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --workspace --no-fail-fast
+      - name: Build release CLI and FFI
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked --release -p sub-gridpack-cli --bin sub-gridpack
+          cargo build --locked --release -p sub-gridpack-ffi
+      - name: CLI smoke, release benchmark gates, C99 FFI smoke, and Debian packages
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          work="${RUNNER_TEMP:-/tmp}/subgridpack-ci"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib" "${work}/debs"
+
+          # Generate deterministic 256x256 float32 elevation raster for CLI smoke.
+          python3 - "${work}/grid.f32" <<'PY'
+          import math, struct, sys
+          w, h = 256, 256
+          vals = []
+          for y in range(h):
+              yf = y / h
+              for x in range(w):
+                  xf = x / w
+                  vals.append(
+                      250.0
+                      + 85.0 * math.sin(xf * 6.0 + 0.3)
+                      + 55.0 * math.cos(yf * 5.0 + 0.8)
+                      + 18.0 * xf * yf
+                  )
+          with open(sys.argv[1], "wb") as fh:
+              fh.write(struct.pack(f"<{len(vals)}f", *vals))
+          PY
+
+          # CLI end-to-end smoke
+          "${bin_dir}/sub-gridpack" pack "${work}/grid.f32" \
+            --width 256 --height 256 --error-bound 0.001 --tile-size 128 \
+            -o "${work}/grid.sgp"
+          "${bin_dir}/sub-gridpack" info "${work}/grid.sgp"
+          "${bin_dir}/sub-gridpack" unpack "${work}/grid.sgp" --frame 0 --level l3 \
+            -o "${work}/grid.out.f32"
+          "${bin_dir}/sub-gridpack" roi "${work}/grid.sgp" --frame 0 --level l3 \
+            --x 64 --y 64 --width 128 --height 128 -o "${work}/grid.roi.f32"
+          "${bin_dir}/sub-gridpack" verify "${work}/grid.sgp" --reference "${work}/grid.f32"
+          "${bin_dir}/sub-gridpack" measure --check-gates
+
+          # C99 FFI smoke and SONAME verification
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          soname="$(readelf -d "${bin_dir}/libsub_gridpack.so" | awk '/\(SONAME\)/ { gsub(/^\[|\]$/, "", $NF); print $NF; exit }')"
+          if [[ "${soname}" != "libsub_gridpack.so.0" ]]; then
+            echo "error: expected SONAME libsub_gridpack.so.0, got '${soname}'" >&2
+            exit 1
+          fi
+          cp "${bin_dir}/libsub_gridpack.so" "${work}/lib/libsub_gridpack.so.${ver}"
+          ln -s "libsub_gridpack.so.${ver}" "${work}/lib/libsub_gridpack.so.0"
+          ln -s "libsub_gridpack.so.0" "${work}/lib/libsub_gridpack.so"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-gridpack-ffi/include \
+            -L"${work}/lib" -Wl,-rpath,"${work}/lib" \
+            -lsub_gridpack -lm \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi"
+
+          # Debian 3-package build verification
+          bash packaging/build-debs.sh --out-dir "${work}/debs" --bin-dir "${bin_dir}"
+          (
+            cd "${work}/debs"
+            sha256sum -c SHA256SUMS
+          )
+          shopt -s nullglob
+          for pkg in sub-gridpack libsubgridpack0 libsubgridpack-dev; do
+            debs=("${work}/debs/${pkg}_"*.deb)
+            if [[ ${#debs[@]} -ne 1 ]]; then
+              echo "error: expected 1 deb for ${pkg}, found ${#debs[@]}" >&2
+              exit 1
+            fi
+            dpkg-deb -I "${debs[0]}" >/dev/null
+            dpkg-deb -c "${debs[0]}" >/dev/null
+          done
+
+          rm -rf "${work}"

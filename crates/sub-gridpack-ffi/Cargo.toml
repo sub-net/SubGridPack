@@ -1,0 +1,19 @@
+[package]
+name = "sub-gridpack-ffi"
+description = "C99 FFI (cdylib + staticlib + rlib) for SubGridPack 2D scientific raster codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["raster", "grid", "dem", "codec", "ffi"]
+categories = ["science", "compression", "api-bindings"]
+
+[lib]
+name = "sub_gridpack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-gridpack-core = { path = "../sub-gridpack-core" }

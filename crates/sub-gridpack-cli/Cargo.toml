@@ -1,0 +1,19 @@
+[package]
+name = "sub-gridpack-cli"
+description = "Command-line pack, unpack, roi, info, verify, and measure tool for SubGridPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["raster", "scientific", "compression", "dem", "cli"]
+categories = ["command-line-utilities", "compression", "science"]
+
+[[bin]]
+name = "sub-gridpack"
+path = "src/main.rs"
+
+[dependencies]
+sub-gridpack-core = { path = "../sub-gridpack-core" }

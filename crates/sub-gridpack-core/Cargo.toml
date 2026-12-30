@@ -1,0 +1,16 @@
+[package]
+name = "sub-gridpack-core"
+description = "SubGridPack (SGP1): no_std + alloc progressive and ROI error-bounded 2D raster codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["raster", "compression", "scientific", "no-std", "rans"]
+categories = ["compression", "science", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]

@@ -1,0 +1,19 @@
+[package]
+name = "sub-gridpack-wasm"
+description = "WebAssembly (wasm-bindgen) encoder and progressive ROI decoder for SubGridPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["raster", "grid", "dem", "codec", "wasm"]
+categories = ["science", "compression", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sub-gridpack-core = { path = "../sub-gridpack-core" }
+wasm-bindgen = "0.2"
