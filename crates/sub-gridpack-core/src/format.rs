@@ -8,10 +8,10 @@ use crate::codec::{DecodeLevel, GridSpec};
 use crate::crc32c::crc32c;
 use crate::error::GridError;
 
-/// Four-byte file magic for SubGridPack v1.
+/// Four-byte file magic for SubGridPack (`SGP1`).
 pub const MAGIC: [u8; 4] = *b"SGP1";
-/// Supported container version.
-pub const VERSION: u8 = 1;
+/// Supported container version (`2` = 8-way interleaved Recoil rANS).
+pub const VERSION: u8 = 2;
 /// Fixed header size in bytes.
 pub const HEADER_LEN: usize = 64;
 /// Frame directory entry size in bytes.

@@ -119,7 +119,7 @@ static int run_orientation_case(uint8_t origin_bottom_left) {
         fprintf(stderr, "smoke: header_info failed (rc=%d): %s\n", rc, sub_gridpack_error());
         goto cleanup;
     }
-    if (info.version != 1u || info.width != width || info.height != height ||
+    if (info.version != 2u || info.width != width || info.height != height ||
         info.frame_count != 1u || info.tile_size != 128u ||
         info.tile_cols != 2u || info.tile_rows != 2u ||
         (info.flags & SUB_GRIDPACK_FLAG_HAS_NODATA) == 0u ||

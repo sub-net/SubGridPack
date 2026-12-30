@@ -6,10 +6,10 @@ SubGridPack (`SGP1`) is a pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_c
 
 ## Crates
 
-- **`sub-gridpack-core`** (`sub_gridpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. Implements the `SGP1` container, 3-level STZ hierarchical cubic-spline predictor, error-bounded uniform quantization with exact NoData bitmask separation, lossless IEEE-754 fallback, temporal `I`/`P` frames, and Recoil decoder-adaptive 4-way interleaved rANS entropy coding.
-- **`sub-gridpack-cli`** (`sub-gridpack`): command-line tool (`pack`, `unpack`, `roi`, `info`, `verify`, `measure`).
-- **`sub-gridpack-ffi`** (`libsub_gridpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`) with `include/sub_gridpack.h`, ELF SONAME `libsub_gridpack.so.0`, and `sub-gridpack.pc` pkg-config metadata.
-- **`sub-gridpack-wasm`** (`sub_gridpack_wasm`): `wasm-bindgen` progressive and ROI encoder/decoder for `wasm32-unknown-unknown` backed by the `#![no_std]` core.
+- **`sub-gridpack-core`** (`sub_gridpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]` and zero default external dependencies. Implements the `SGP1` v2 container, 3-level STZ hierarchical cubic-spline predictor with reusable zero-allocation per-tile scratch buffers and branchless auto-vectorizable interior kernels, error-bounded uniform quantization with exact NoData bitmask separation, lossless IEEE-754 fallback, temporal `I`/`P` frames, 8-way interleaved Recoil rANS entropy coding, and an opt-in `parallel` (`rayon`) feature for multi-threaded tile execution alongside bit-identical `*_scalar` entry points.
+- **`sub-gridpack-cli`** (`sub-gridpack`): command-line tool (`pack`, `unpack`, `roi`, `info`, `verify`, `measure`) with the `parallel` feature enabled.
+- **`sub-gridpack-ffi`** (`libsub_gridpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`) with the `parallel` feature enabled, `include/sub_gridpack.h`, ELF SONAME `libsub_gridpack.so.0`, and `sub-gridpack.pc` pkg-config metadata.
+- **`sub-gridpack-wasm`** (`sub_gridpack_wasm`): `wasm-bindgen` progressive and ROI encoder/decoder for `wasm32-unknown-unknown` backed by the default `#![no_std]` core (zero `rayon` dependency).
 
 SubGridPack is an original Rust implementation. It does not wrap SZ3, SPERR, ZFP, GDAL, or zstd as the codec.
 
@@ -18,7 +18,7 @@ SubGridPack is an original Rust implementation. It does not wrap SZ3, SPERR, ZFP
 SubGridPack combines three published techniques in one streaming container:
 
 1. **3-Level STZ Hierarchical Decomposition** ([arXiv:2509.01626](https://arxiv.org/abs/2509.01626)): partitions each macro-tile (`64×64`, `128×128`, or `256×256` cells) into stride-4 (`L1`), stride-2 (`L2`), and stride-1 (`L3`) sub-lattices. `L1` uses 2D Lorenzo prediction; `L2` and `L3` use directional 1D cubic-spline interpolation (`[-1, 9, 9, -1] / 16` interior stencil, quadratic boundary stencil) with per-level error bounds (`0.5×`, `0.75×`, `1.0× eb`) and exact linear quantization with an outlier escape stream guaranteeing `|x - x_hat| <= eb`.
-2. **Recoil Decoder-Adaptive Interleaved rANS** ([arXiv:2306.12141](https://arxiv.org/abs/2306.12141), [arXiv:1402.3392](https://arxiv.org/abs/1402.3392)): encodes quantization residuals with 4-way 16-bit-renormalized interleaved rANS (`PROB_BITS = 12`, `PROB_SCALE = 4096`) and records lightweight intermediate-state split points at renormalization boundaries so single-threaded WASM and multi-core decoders consume the exact same bitstream without re-encoding.
+2. **Recoil Decoder-Adaptive 8-Way Interleaved rANS** ([arXiv:2306.12141](https://arxiv.org/abs/2306.12141), [arXiv:1402.3392](https://arxiv.org/abs/1402.3392)): encodes quantization residuals with 8-way 16-bit-renormalized branchless interleaved rANS (`LANES = 8`, `PROB_BITS = 12`, `PROB_SCALE = 4096`), pre-subtracted 32-bit decode LUTs, compact state serialization, and lightweight intermediate-state split points at 8-symbol renormalization boundaries so single-threaded WASM and multi-core decoders consume the exact same bitstream without re-encoding.
 3. **NoData Bitmask & Temporal `I`/`P` Frames**: separates invalid/NaN cells into a compressed bitmask so `NoData` cells never pollute spline stencils and round-trip bit-exact. Multi-frame stacks support temporal delta `P`-frames predicted from the reconstructed previous frame so error never drifts beyond `eb`.
 
 ### Container Layout
@@ -28,7 +28,7 @@ All wire integers are little-endian. Maximum raster dimensions are guarded again
 ```text
 Header (64 bytes fixed):
   [0..4]   magic:          "SGP1"
-  [4]      version:        u8 = 1
+  [4]      version:        u8 = 2
   [5]      flags:          u8   // bit0=HAS_NODATA, bit1=ORIGIN_BOTTOM_LEFT, bit2=TIME_SERIES, bit3=LOSSLESS
   [6]      error_mode:     u8   // 0=ABS, 1=REL, 2=LOSSLESS
   [7]      tile_shift:     u8   // tile_size = 1 << tile_shift (6..=8 -> 64, 128, 256)
@@ -104,7 +104,9 @@ let patch = decode_roi(
 )?;
 ```
 
-`sub-gridpack-core` compiles with `#![no_std]` + `alloc` on `wasm32-unknown-unknown` and bare-metal `x86_64-unknown-none`.
+`sub-gridpack-core` compiles with default `#![no_std]` + `alloc` (zero external dependencies) on `wasm32-unknown-unknown` and bare-metal `x86_64-unknown-none`.
+
+Enable the optional `parallel` Cargo feature (`rayon`) to parallelize multi-tile encode/decode across CPU cores with per-thread scratch reuse; explicit scalar entry points (`encode_grid_scalar`, `encode_series_scalar`, `decode_frame_scalar`, `decode_roi_scalar`) remain always available and produce bit-identical output.
 
 ## CLI Quick Start (`sub-gridpack`)
 
@@ -130,7 +132,8 @@ sub-gridpack roi dem.sgp -o patch.raw --x 256 --y 256 --width 256 --height 256 -
 # Verify CRC32C, all frames, ROI bit-identity, and max absolute error against raw reference
 sub-gridpack verify dem.sgp --reference dem.raw
 
-# Run deterministic synthetic DEM + flood time-series + Recoil split benchmarks
+# Run deterministic synthetic DEM (scalar + parallel, tile sizes 128 and 256),
+# flood time-series, and Recoil 16-split overhead benchmarks
 sub-gridpack measure --quick
 sub-gridpack measure --check-gates
 ```

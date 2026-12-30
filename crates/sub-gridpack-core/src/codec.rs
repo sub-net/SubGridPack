@@ -3,7 +3,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::bitmask::{extract_nodata_mask, fill_nodata_scanline};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+use crate::bitmask::{extract_nodata_mask_into, fill_nodata_scanline};
 use crate::error::GridError;
 use crate::format::{
     parse_frame_directory_with_header, parse_frame_tile_layout, tile_size_to_shift, FrameDirEntry,
@@ -13,8 +16,8 @@ use crate::format::{
     MAX_CELLS, MAX_FRAMES, TILE_INDEX_ENTRY_LEN, VERSION,
 };
 use crate::stz::{
-    decode_tile_lossless, decode_tile_lossy, encode_tile_lossless, encode_tile_lossy, DecodedTile,
-    TileReconState,
+    decode_tile_lossless_into, decode_tile_lossy_into, encode_tile_lossless_with_scratch,
+    encode_tile_lossy_with_scratch, EncodedTileLevels, TileReconState, TileScratch,
 };
 
 struct ChainFrame<'a> {
@@ -130,6 +133,10 @@ pub struct DecodedGrid {
 }
 
 /// Encode a single 2D `f32` grid into an `SGP1` container.
+///
+/// When the optional `parallel` feature is enabled and the grid spans multiple tiles,
+/// tile encoding runs across worker threads while producing bit-identical output to
+/// [`encode_grid_scalar`].
 pub fn encode_grid(
     spec: &GridSpec,
     values: &[f32],
@@ -139,6 +146,17 @@ pub fn encode_grid(
     encode_series(spec, &[values], bound, tile_size, 1)
 }
 
+/// Encode a single 2D `f32` grid strictly on the calling thread (never spawns threads,
+/// even when the `parallel` feature is enabled).
+pub fn encode_grid_scalar(
+    spec: &GridSpec,
+    values: &[f32],
+    bound: ErrorBound,
+    tile_size: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_scalar(spec, &[values], bound, tile_size, 1)
+}
+
 /// Encode a multi-frame 2D `f32` time-series into an `SGP1` container.
 ///
 /// Frames at `idx == 0` or `keyframe_interval > 0 && idx % keyframe_interval == 0`
@@ -146,12 +164,119 @@ pub fn encode_grid(
 /// as drift-free P-frames (`DELTA_PREV`) relative to the preceding reconstructed frame.
 /// Passing `keyframe_interval == 0` encodes frame 0 as a keyframe and all remaining
 /// frames as P-frames.
+///
+/// When the optional `parallel` feature is enabled, tile encoding runs in parallel
+/// and produces bit-identical output to [`encode_series_scalar`].
 pub fn encode_series(
     spec: &GridSpec,
     frames: &[&[f32]],
     bound: ErrorBound,
     tile_size: u32,
     keyframe_interval: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_impl(
+        spec,
+        frames,
+        bound,
+        tile_size,
+        keyframe_interval,
+        cfg!(feature = "parallel"),
+    )
+}
+
+/// Encode a multi-frame 2D `f32` time-series strictly on the calling thread.
+pub fn encode_series_scalar(
+    spec: &GridSpec,
+    frames: &[&[f32]],
+    bound: ErrorBound,
+    tile_size: u32,
+    keyframe_interval: u32,
+) -> Result<Vec<u8>, GridError> {
+    encode_series_impl(spec, frames, bound, tile_size, keyframe_interval, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_single_tile(
+    frame: &[f32],
+    prev_state: Option<&TileReconState>,
+    nodata_bits: Option<u32>,
+    w: usize,
+    h: usize,
+    ts: usize,
+    tile_cols: usize,
+    tile_idx: usize,
+    is_lossless: bool,
+    effective_eb: f32,
+    write_effective_eb: bool,
+    need_recon_state: bool,
+    scratch: &mut TileScratch,
+) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
+    let ty = tile_idx / tile_cols;
+    let tx = tile_idx % tile_cols;
+    let y0 = ty * ts;
+    let x0 = tx * ts;
+    let th = (h - y0).min(ts);
+    let tw = (w - x0).min(ts);
+
+    // Gather tile into reusable contiguous scratch buffer.
+    let tile_len = tw * th;
+    if scratch.tile_buf.len() < tile_len {
+        scratch.tile_buf.resize(tile_len, 0.0);
+    }
+    let tile_buf = &mut scratch.tile_buf[..tile_len];
+    for row in 0..th {
+        let src = (y0 + row) * w + x0;
+        tile_buf[row * tw..(row + 1) * tw].copy_from_slice(&frame[src..src + tw]);
+    }
+
+    // Extract optional NoData mask and transiently fill holes for finite stencils.
+    let has_mask = if let Some(nd_bits) = nodata_bits {
+        let has_any = extract_nodata_mask_into(tile_buf, Some(nd_bits), &mut scratch.mask_buf);
+        if has_any {
+            fill_nodata_scanline(tile_buf, tw, th, &scratch.mask_buf);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if is_lossless {
+        let (levels, full_opt) = encode_tile_lossless_with_scratch(
+            prev_state.map(|s| s.full.as_slice()),
+            has_mask,
+            tw,
+            th,
+            need_recon_state,
+            scratch,
+        )?;
+        let recon_opt = full_opt.map(|full| TileReconState {
+            l1_coarse: Vec::new(),
+            full,
+        });
+        Ok((levels, recon_opt))
+    } else {
+        encode_tile_lossy_with_scratch(
+            prev_state,
+            has_mask,
+            tw,
+            th,
+            effective_eb,
+            write_effective_eb,
+            need_recon_state,
+            scratch,
+        )
+    }
+}
+
+fn encode_series_impl(
+    spec: &GridSpec,
+    frames: &[&[f32]],
+    bound: ErrorBound,
+    tile_size: u32,
+    keyframe_interval: u32,
+    use_parallel: bool,
 ) -> Result<Vec<u8>, GridError> {
     validate_spec(spec)?;
     let tile_shift = tile_size_to_shift(tile_size)?;
@@ -238,16 +363,22 @@ pub fn encode_series(
     let w = spec.width as usize;
     let h = spec.height as usize;
     let ts = tile_size as usize;
+    let tile_cols_usize = tile_cols as usize;
 
     let mut encoded_frames: Vec<(u8, Vec<u8>)> = Vec::with_capacity(frames.len());
     // Reconstructed filled per-tile states from previous frame for P-frame delta coding.
     let mut prev_tiles: Vec<TileReconState> = Vec::new();
-    let mut tile_buf: Vec<f32> = Vec::with_capacity(ts * ts);
+    let mut scalar_scratch: Option<TileScratch> = None;
 
     for (frame_idx, frame) in frames.iter().enumerate() {
         let is_keyframe = frame_idx == 0
             || (keyframe_interval > 0
                 && (frame_idx as u32).rem_euclid(keyframe_interval) == 0);
+        let next_is_keyframe = frame_idx + 1 < frames.len()
+            && keyframe_interval > 0
+            && ((frame_idx + 1) as u32).rem_euclid(keyframe_interval) == 0;
+        let need_recon_state = frame_idx + 1 < frames.len() && !next_is_keyframe;
+
         let frame_kind = if is_keyframe {
             FRAME_KIND_KEYFRAME
         } else {
@@ -260,97 +391,88 @@ pub fn encode_series(
             _ => 0.0,
         };
         let write_effective_eb = error_mode == ERROR_MODE_REL;
-
-        let mut l1_blobs: Vec<Vec<u8>> = Vec::with_capacity(tile_count);
-        let mut l2_blobs: Vec<Vec<u8>> = Vec::with_capacity(tile_count);
-        let mut l3_blobs: Vec<Vec<u8>> = Vec::with_capacity(tile_count);
-        let mut curr_tiles: Vec<TileReconState> = if frames.len() > 1 {
-            Vec::with_capacity(tile_count)
+        let prev_slice: Option<&[TileReconState]> = if is_keyframe {
+            None
         } else {
-            Vec::new()
+            Some(prev_tiles.as_slice())
         };
 
-        let mut tile_idx = 0usize;
-        for ty in 0..tile_rows as usize {
-            let y0 = ty * ts;
-            let th = (h - y0).min(ts);
-            for tx in 0..tile_cols as usize {
-                let x0 = tx * ts;
-                let tw = (w - x0).min(ts);
-
-                // Gather tile into contiguous scratch buffer.
-                tile_buf.clear();
-                tile_buf.resize(tw * th, 0.0);
-                for row in 0..th {
-                    let src = (y0 + row) * w + x0;
-                    tile_buf[row * tw..(row + 1) * tw].copy_from_slice(&frame[src..src + tw]);
-                }
-
-                // Extract optional NoData mask and transiently fill holes for finite stencils.
-                let tile_mask = if let Some(nd_bits) = spec.nodata_bits {
-                    let (mask_bytes, has_any) = extract_nodata_mask(&tile_buf, Some(nd_bits));
-                    if has_any {
-                        fill_nodata_scanline(&mut tile_buf, tw, th, &mask_bytes);
-                        Some(mask_bytes)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let prev_state = if is_keyframe {
-                    None
-                } else {
-                    Some(&prev_tiles[tile_idx])
-                };
-
-                let (levels, recon_state) = if is_lossless {
-                    let (lv, full) = encode_tile_lossless(
-                        &tile_buf,
-                        prev_state.map(|s| s.full.as_slice()),
-                        tile_mask.as_deref(),
-                        tw,
-                        th,
-                    )?;
-                    (
-                        lv,
-                        TileReconState {
-                            l1_coarse: Vec::new(),
-                            full,
-                        },
-                    )
-                } else {
-                    encode_tile_lossy(
-                        &tile_buf,
-                        prev_state,
-                        tile_mask.as_deref(),
-                        tw,
-                        th,
+        #[cfg(feature = "parallel")]
+        let tile_results: Vec<(EncodedTileLevels, Option<TileReconState>)> =
+            if use_parallel && tile_count >= 2 {
+                (0..tile_count)
+                    .into_par_iter()
+                    .map_init(TileScratch::new, |scratch, tile_idx| {
+                        encode_single_tile(
+                            frame,
+                            prev_slice.map(|p| &p[tile_idx]),
+                            spec.nodata_bits,
+                            w,
+                            h,
+                            ts,
+                            tile_cols_usize,
+                            tile_idx,
+                            is_lossless,
+                            effective_eb,
+                            write_effective_eb,
+                            need_recon_state,
+                            scratch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, GridError>>()?
+            } else {
+                let scratch = scalar_scratch.get_or_insert_with(TileScratch::new);
+                let mut res = Vec::with_capacity(tile_count);
+                for tile_idx in 0..tile_count {
+                    res.push(encode_single_tile(
+                        frame,
+                        prev_slice.map(|p| &p[tile_idx]),
+                        spec.nodata_bits,
+                        w,
+                        h,
+                        ts,
+                        tile_cols_usize,
+                        tile_idx,
+                        is_lossless,
                         effective_eb,
                         write_effective_eb,
-                    )?
-                };
-
-                l1_blobs.push(levels.l1);
-                l2_blobs.push(levels.l2);
-                l3_blobs.push(levels.l3);
-                if frames.len() > 1 {
-                    curr_tiles.push(recon_state);
+                        need_recon_state,
+                        scratch,
+                    )?);
                 }
-                tile_idx += 1;
-            }
-        }
+                res
+            };
 
-        if frames.len() > 1 {
-            prev_tiles = curr_tiles;
-        }
+        #[cfg(not(feature = "parallel"))]
+        let tile_results: Vec<(EncodedTileLevels, Option<TileReconState>)> = {
+            let _ = use_parallel;
+            let scratch = scalar_scratch.get_or_insert_with(TileScratch::new);
+            let mut res = Vec::with_capacity(tile_count);
+            for tile_idx in 0..tile_count {
+                res.push(encode_single_tile(
+                    frame,
+                    prev_slice.map(|p| &p[tile_idx]),
+                    spec.nodata_bits,
+                    w,
+                    h,
+                    ts,
+                    tile_cols_usize,
+                    tile_idx,
+                    is_lossless,
+                    effective_eb,
+                    write_effective_eb,
+                    need_recon_state,
+                    scratch,
+                )?);
+            }
+            res
+        };
 
         // Assemble frame: Tile Index Table + [All L1] + [All L2] + [All L3]
         let table_bytes = tile_count * TILE_INDEX_ENTRY_LEN;
-        let l1_total: usize = l1_blobs.iter().map(Vec::len).sum();
-        let l2_total: usize = l2_blobs.iter().map(Vec::len).sum();
-        let l3_total: usize = l3_blobs.iter().map(Vec::len).sum();
+        let l1_total: usize = tile_results.iter().map(|(lv, _)| lv.l1.len()).sum();
+        let l2_total: usize = tile_results.iter().map(|(lv, _)| lv.l2.len()).sum();
+        let l3_total: usize = tile_results.iter().map(|(lv, _)| lv.l3.len()).sum();
         let frame_total = table_bytes
             .checked_add(l1_total)
             .and_then(|v| v.checked_add(l2_total))
@@ -362,10 +484,10 @@ pub fn encode_series(
 
         let mut frame_buf = Vec::with_capacity(frame_total);
         let mut l1_cursor = table_bytes;
-        for t in 0..tile_count {
-            let l1_len = l1_blobs[t].len();
-            let l2_len = l2_blobs[t].len();
-            let l3_len = l3_blobs[t].len();
+        for (lv, _) in &tile_results {
+            let l1_len = lv.l1.len();
+            let l2_len = lv.l2.len();
+            let l3_len = lv.l3.len();
             TileIndexEntry {
                 tile_offset: l1_cursor as u32,
                 l1_len: l1_len as u32,
@@ -375,14 +497,24 @@ pub fn encode_series(
             .write_to(&mut frame_buf);
             l1_cursor += l1_len;
         }
-        for blob in &l1_blobs {
-            frame_buf.extend_from_slice(blob);
+        for (lv, _) in &tile_results {
+            frame_buf.extend_from_slice(&lv.l1);
         }
-        for blob in &l2_blobs {
-            frame_buf.extend_from_slice(blob);
+        for (lv, _) in &tile_results {
+            frame_buf.extend_from_slice(&lv.l2);
         }
-        for blob in &l3_blobs {
-            frame_buf.extend_from_slice(blob);
+        for (lv, _) in &tile_results {
+            frame_buf.extend_from_slice(&lv.l3);
+        }
+
+        if need_recon_state {
+            prev_tiles.clear();
+            prev_tiles.reserve(tile_count);
+            for (_, state_opt) in tile_results {
+                prev_tiles.push(state_opt.expect("recon state requested"));
+            }
+        } else {
+            prev_tiles.clear();
         }
 
         encoded_frames.push((frame_kind, frame_buf));
@@ -417,10 +549,32 @@ pub fn read_header(sgp: &[u8]) -> Result<SgpHeader, GridError> {
 }
 
 /// Decode a full frame at the requested progressive `DecodeLevel`.
+///
+/// When the optional `parallel` feature is enabled and the frame spans multiple tiles,
+/// tile decoding runs in parallel while producing bit-identical output to
+/// [`decode_frame_scalar`].
 pub fn decode_frame(
     sgp: &[u8],
     frame_idx: u32,
     level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    decode_frame_impl(sgp, frame_idx, level, cfg!(feature = "parallel"))
+}
+
+/// Decode a full frame strictly on the calling thread.
+pub fn decode_frame_scalar(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    decode_frame_impl(sgp, frame_idx, level, false)
+}
+
+fn decode_frame_impl(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    use_parallel: bool,
 ) -> Result<DecodedGrid, GridError> {
     let header = SgpHeader::parse(sgp)?;
     let (lw, lh) = header.level_dimensions(level);
@@ -435,12 +589,14 @@ pub fn decode_frame(
             height: lh,
         },
         level,
+        use_parallel,
     )
 }
 
 /// Decode only tiles intersecting `roi` for `frame_idx` at `level`.
 ///
-/// Output values are bit-identical to cropping `decode_frame(sgp, frame_idx, level)` to `roi`.
+/// Output values are bit-identical to cropping `decode_frame(sgp, frame_idx, level)` to `roi`
+/// and bit-identical to [`decode_roi_scalar`].
 pub fn decode_roi(
     sgp: &[u8],
     frame_idx: u32,
@@ -448,7 +604,176 @@ pub fn decode_roi(
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
     let header = SgpHeader::parse(sgp)?;
-    decode_roi_with_header(sgp, &header, frame_idx, roi, level)
+    decode_roi_with_header(sgp, &header, frame_idx, roi, level, cfg!(feature = "parallel"))
+}
+
+/// Decode only tiles intersecting `roi` strictly on the calling thread.
+pub fn decode_roi_scalar(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+) -> Result<DecodedGrid, GridError> {
+    let header = SgpHeader::parse(sgp)?;
+    decode_roi_with_header(sgp, &header, frame_idx, roi, level, false)
+}
+
+struct DecodeCtx<'a> {
+    header: &'a SgpHeader,
+    chain_frames: &'a [ChainFrame<'a>],
+    roi: Roi,
+    roi_x1: usize,
+    stride: usize,
+    level_num: u8,
+    ts: usize,
+    tile_level_size: usize,
+    tx0: usize,
+    tx1: usize,
+    out_w: usize,
+    is_lossless: bool,
+    expect_effective_eb: bool,
+    tile_cols: usize,
+    full_w: usize,
+    full_h: usize,
+    nd_val: f32,
+}
+
+impl<'a> DecodeCtx<'a> {
+    /// Decode one tile `(ty, tx)` across all chain frames into `scratch`, returning
+    /// `(has_mask, tile_lw, tile_lh)`. Decoded values reside in `scratch.decoded_slice(level_num, tile_lw * tile_lh)`.
+    fn decode_tile_chain(
+        &self,
+        ty: usize,
+        tx: usize,
+        scratch: &mut TileScratch,
+    ) -> Result<(bool, usize, usize, usize, usize), GridError> {
+        let full_y0 = ty * self.ts;
+        let full_x0 = tx * self.ts;
+        let th = (self.full_h - full_y0).min(self.ts);
+        let tw = (self.full_w - full_x0).min(self.ts);
+        let tile_lw = tw.div_ceil(self.stride);
+        let tile_lh = th.div_ceil(self.stride);
+        let tile_idx = ty * self.tile_cols + tx;
+
+        let mut has_mask = false;
+        let chain_len = self.chain_frames.len();
+        for (step_idx, cf) in self.chain_frames.iter().enumerate() {
+            let te = cf.layout.entries[tile_idx];
+            let l1_start = te.tile_offset as usize;
+            let l1_slice = &cf.bytes[l1_start..l1_start + te.l1_len as usize];
+            let l2_start = cf.l2_offsets[tile_idx];
+            let l2_slice = &cf.bytes[l2_start..l2_start + te.l2_len as usize];
+            let l3_start = cf.l3_offsets[tile_idx];
+            let l3_slice = &cf.bytes[l3_start..l3_start + te.l3_len as usize];
+
+            let has_prev = step_idx > 0;
+            has_mask = if self.is_lossless {
+                decode_tile_lossless_into(
+                    l1_slice,
+                    l2_slice,
+                    l3_slice,
+                    has_prev,
+                    tw,
+                    th,
+                    self.level_num,
+                    scratch,
+                )?
+            } else {
+                decode_tile_lossy_into(
+                    l1_slice,
+                    l2_slice,
+                    l3_slice,
+                    has_prev,
+                    tw,
+                    th,
+                    self.header.error_bound,
+                    self.expect_effective_eb,
+                    self.level_num,
+                    scratch,
+                )?
+            };
+
+            if step_idx + 1 < chain_len {
+                scratch.promote_decoded_to_prev(self.level_num, self.is_lossless);
+            }
+        }
+        Ok((has_mask, tw, th, tile_lw, tile_lh))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_tile_into_band(
+        &self,
+        band: &mut [f32],
+        tile_values: &[f32],
+        tile_mask: Option<&[u8]>,
+        tw: usize,
+        tile_lw: usize,
+        tx: usize,
+        local_y0: usize,
+        copy_h: usize,
+    ) {
+        let tile_lx0 = tx * self.tile_level_size;
+        let copy_lx0 = tile_lx0.max(self.roi.x as usize);
+        let copy_lx1 = (tile_lx0 + tile_lw).min(self.roi_x1);
+        let local_x0 = copy_lx0 - tile_lx0;
+        let copy_w = copy_lx1 - copy_lx0;
+        let dst_x0 = copy_lx0 - self.roi.x as usize;
+
+        if let Some(mask_bytes) = tile_mask {
+            for dy in 0..copy_h {
+                let ly = local_y0 + dy;
+                let src_row = ly * tile_lw + local_x0;
+                let dst_row = dy * self.out_w + dst_x0;
+                let full_local_y = ly * self.stride;
+                let dst_slice = &mut band[dst_row..dst_row + copy_w];
+                let src_slice = &tile_values[src_row..src_row + copy_w];
+                for dx in 0..copy_w {
+                    let lx = local_x0 + dx;
+                    let bit_idx = full_local_y * tw + lx * self.stride;
+                    let valid = (mask_bytes[bit_idx >> 3] >> (bit_idx & 7)) & 1 != 0;
+                    dst_slice[dx] = if valid { src_slice[dx] } else { self.nd_val };
+                }
+            }
+        } else {
+            for dy in 0..copy_h {
+                let src_row = (local_y0 + dy) * tile_lw + local_x0;
+                let dst_row = dy * self.out_w + dst_x0;
+                band[dst_row..dst_row + copy_w]
+                    .copy_from_slice(&tile_values[src_row..src_row + copy_w]);
+            }
+        }
+    }
+
+    fn decode_tile_row_sequential(
+        &self,
+        ty: usize,
+        local_y0: usize,
+        copy_h: usize,
+        band: &mut [f32],
+        scratch: &mut TileScratch,
+    ) -> Result<(), GridError> {
+        for tx in self.tx0..=self.tx1 {
+            let (has_mask, tw, _th, tile_lw, tile_lh) =
+                self.decode_tile_chain(ty, tx, scratch)?;
+            let tile_values = scratch.decoded_values(self.level_num, tile_lw * tile_lh);
+            let tile_mask = if has_mask {
+                Some(scratch.mask_buf.as_slice())
+            } else {
+                None
+            };
+            self.copy_tile_into_band(
+                band,
+                tile_values,
+                tile_mask,
+                tw,
+                tile_lw,
+                tx,
+                local_y0,
+                copy_h,
+            );
+        }
+        Ok(())
+    }
 }
 
 fn decode_roi_with_header(
@@ -457,6 +782,7 @@ fn decode_roi_with_header(
     frame_idx: u32,
     roi: Roi,
     level: DecodeLevel,
+    use_parallel: bool,
 ) -> Result<DecodedGrid, GridError> {
     if frame_idx >= header.frame_count {
         return Err(GridError::FrameOutOfBounds {
@@ -494,7 +820,6 @@ fn decode_roi_with_header(
         let end = start + entry.frame_byte_len as usize;
         let frame_bytes = &sgp[start..end];
         let layout = parse_frame_tile_layout(frame_bytes, header)?;
-        // Precompute L2 and L3 per-tile offsets inside frame_bytes.
         let tile_count = layout.entries.len();
         let mut l2_offsets = Vec::with_capacity(tile_count);
         let mut l3_offsets = Vec::with_capacity(tile_count);
@@ -517,12 +842,15 @@ fn decode_roi_with_header(
     let stride = level.stride() as usize;
     let level_num = level.level_num();
     let ts = header.tile_size() as usize;
-    let tile_level_size = ts / stride; // exact: T in {64, 128, 256}, stride in {1, 2, 4}
+    let tile_level_size = ts / stride;
 
     let tx0 = (roi.x as usize) / tile_level_size;
     let tx1 = ((roi_x1 as usize) - 1) / tile_level_size;
     let ty0 = (roi.y as usize) / tile_level_size;
     let ty1 = ((roi_y1 as usize) - 1) / tile_level_size;
+    let num_tile_rows = ty1 - ty0 + 1;
+    let num_tile_cols = tx1 - tx0 + 1;
+    let total_tiles = num_tile_rows * num_tile_cols;
 
     let out_w = roi.width as usize;
     let out_h = roi.height as usize;
@@ -531,113 +859,121 @@ fn decode_roi_with_header(
         .ok_or(GridError::DimensionsOverflow)?;
     let mut values = vec![0.0f32; out_len];
 
-    let is_lossless = header.is_lossless();
-    let expect_effective_eb = header.error_mode == ERROR_MODE_REL;
-    let tile_cols = header.tile_cols as usize;
-    let full_w = header.width as usize;
-    let full_h = header.height as usize;
-    let nd_val = f32::from_bits(header.nodata_bits);
+    let ctx = DecodeCtx {
+        header,
+        chain_frames: &chain_frames,
+        roi,
+        roi_x1: roi_x1 as usize,
+        stride,
+        level_num,
+        ts,
+        tile_level_size,
+        tx0,
+        tx1,
+        out_w,
+        is_lossless: header.is_lossless(),
+        expect_effective_eb: header.error_mode == ERROR_MODE_REL,
+        tile_cols: header.tile_cols as usize,
+        full_w: header.width as usize,
+        full_h: header.height as usize,
+        nd_val: f32::from_bits(header.nodata_bits),
+    };
 
-    // Decode ONLY intersecting tiles across [chain_start..=frame_idx].
-    for ty in ty0..=ty1 {
-        let full_y0 = ty * ts;
-        let th = (full_h - full_y0).min(ts);
-        let tile_lh = th.div_ceil(stride);
-        let tile_ly0 = ty * tile_level_size;
-
-        for tx in tx0..=tx1 {
-            let full_x0 = tx * ts;
-            let tw = (full_w - full_x0).min(ts);
-            let tile_lw = tw.div_ceil(stride);
-            let tile_lx0 = tx * tile_level_size;
-            let tile_idx = ty * tile_cols + tx;
-
-            let mut prev_recon: Option<Vec<f32>> = None;
-            let mut prev_l1_coarse: Option<Vec<f32>> = None;
-            let mut final_tile: Option<DecodedTile> = None;
-
-            for (step_idx, cf) in chain_frames.iter().enumerate() {
-                let te = cf.layout.entries[tile_idx];
-                let l1_start = te.tile_offset as usize;
-                let l1_slice = &cf.bytes[l1_start..l1_start + te.l1_len as usize];
-                let l2_start = cf.l2_offsets[tile_idx];
-                let l2_slice = &cf.bytes[l2_start..l2_start + te.l2_len as usize];
-                let l3_start = cf.l3_offsets[tile_idx];
-                let l3_slice = &cf.bytes[l3_start..l3_start + te.l3_len as usize];
-
-                let decoded = if is_lossless {
-                    decode_tile_lossless(
-                        l1_slice,
-                        l2_slice,
-                        l3_slice,
-                        prev_recon.as_deref(),
-                        tw,
-                        th,
-                        level_num,
-                    )?
-                } else {
-                    decode_tile_lossy(
-                        l1_slice,
-                        l2_slice,
-                        l3_slice,
-                        prev_l1_coarse.as_deref(),
-                        prev_recon.as_deref(),
-                        tw,
-                        th,
-                        header.error_bound,
-                        expect_effective_eb,
-                        level_num,
-                    )?
-                };
-
-                if step_idx + 1 == chain_frames.len() {
-                    final_tile = Some(decoded);
-                } else {
-                    prev_recon = Some(decoded.values);
-                    prev_l1_coarse = Some(decoded.l1_coarse);
-                }
-            }
-
-            let decoded = final_tile.expect("chain_frames is non-empty");
-
-            // Compute exact overlap between this tile's level box and the requested ROI.
-            let copy_lx0 = tile_lx0.max(roi.x as usize);
-            let copy_lx1 = (tile_lx0 + tile_lw).min(roi_x1 as usize);
+    // Partition `values` into disjoint horizontal row-bands (one per tile row `ty`).
+    let mut bands: Vec<(usize, usize, usize, &mut [f32])> = Vec::with_capacity(num_tile_rows);
+    {
+        let mut rem: &mut [f32] = &mut values;
+        for ty in ty0..=ty1 {
+            let full_y0 = ty * ts;
+            let th = (ctx.full_h - full_y0).min(ts);
+            let tile_lh = th.div_ceil(stride);
+            let tile_ly0 = ty * tile_level_size;
             let copy_ly0 = tile_ly0.max(roi.y as usize);
             let copy_ly1 = (tile_ly0 + tile_lh).min(roi_y1 as usize);
-
-            let local_x0 = copy_lx0 - tile_lx0;
-            let local_y0 = copy_ly0 - tile_ly0;
-            let copy_w = copy_lx1 - copy_lx0;
             let copy_h = copy_ly1 - copy_ly0;
-            let dst_x0 = copy_lx0 - roi.x as usize;
-            let dst_y0 = copy_ly0 - roi.y as usize;
+            let (band, rest) = rem.split_at_mut(copy_h * out_w);
+            rem = rest;
+            bands.push((ty, copy_ly0 - tile_ly0, copy_h, band));
+        }
+        debug_assert!(rem.is_empty());
+    }
 
-            if let Some(mask_bytes) = decoded.mask.as_deref() {
-                for dy in 0..copy_h {
-                    let ly = local_y0 + dy;
-                    let src_row = ly * tile_lw + local_x0;
-                    let dst_row = (dst_y0 + dy) * out_w + dst_x0;
-                    let full_local_y = ly * stride;
-                    for dx in 0..copy_w {
-                        let lx = local_x0 + dx;
-                        let bit_idx = full_local_y * tw + lx * stride;
-                        let valid = (mask_bytes[bit_idx >> 3] >> (bit_idx & 7)) & 1 != 0;
-                        values[dst_row + dx] = if valid {
-                            decoded.values[src_row + dx]
-                        } else {
-                            nd_val
-                        };
-                    }
-                }
-            } else {
-                for dy in 0..copy_h {
-                    let src_row = (local_y0 + dy) * tile_lw + local_x0;
-                    let dst_row = (dst_y0 + dy) * out_w + dst_x0;
-                    values[dst_row..dst_row + copy_w]
-                        .copy_from_slice(&decoded.values[src_row..src_row + copy_w]);
-                }
+    #[cfg(feature = "parallel")]
+    if use_parallel && total_tiles >= 2 {
+        let num_threads = rayon::current_num_threads();
+        if num_tile_rows >= num_threads || num_tile_cols == 1 {
+            // Enough tile rows to saturate all worker threads directly with zero per-tile allocs.
+            bands.into_par_iter().try_for_each_init(
+                TileScratch::new,
+                |scratch, (ty, local_y0, copy_h, band)| {
+                    ctx.decode_tile_row_sequential(ty, local_y0, copy_h, band, scratch)
+                },
+            )?;
+        } else {
+            // Fewer tile rows than worker threads (e.g. 256-tile grids or wide ROIs):
+            // parallelize across all (ty, tx) tiles so every core stays busy, then scatter
+            // each row's tiles into its disjoint row-band.
+            struct DecodedColTile {
+                tx: usize,
+                tw: usize,
+                tile_lw: usize,
+                vals: Vec<f32>,
+                mask: Option<Vec<u8>>,
             }
+            bands.into_par_iter().try_for_each(
+                |(ty, local_y0, copy_h, band)| -> Result<(), GridError> {
+                    let cols: Vec<DecodedColTile> = (tx0..=tx1)
+                        .into_par_iter()
+                        .map_init(TileScratch::new, |scratch, tx| {
+                            let (has_mask, tw, _th, tile_lw, tile_lh) =
+                                ctx.decode_tile_chain(ty, tx, scratch)?;
+                            let vals = scratch
+                                .decoded_values(level_num, tile_lw * tile_lh)
+                                .to_vec();
+                            let mask = if has_mask {
+                                Some(scratch.mask_buf.clone())
+                            } else {
+                                None
+                            };
+                            Ok(DecodedColTile {
+                                tx,
+                                tw,
+                                tile_lw,
+                                vals,
+                                mask,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, GridError>>()?;
+
+                    for col in cols {
+                        ctx.copy_tile_into_band(
+                            band,
+                            &col.vals,
+                            col.mask.as_deref(),
+                            col.tw,
+                            col.tile_lw,
+                            col.tx,
+                            local_y0,
+                            copy_h,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    } else {
+        let mut scratch = TileScratch::new();
+        for (ty, local_y0, copy_h, band) in bands {
+            ctx.decode_tile_row_sequential(ty, local_y0, copy_h, band, &mut scratch)?;
+        }
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = (use_parallel, total_tiles, num_tile_cols);
+        let mut scratch = TileScratch::new();
+        for (ty, local_y0, copy_h, band) in bands {
+            ctx.decode_tile_row_sequential(ty, local_y0, copy_h, band, &mut scratch)?;
         }
     }
 

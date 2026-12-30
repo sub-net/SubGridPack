@@ -4,10 +4,11 @@
 use sub_gridpack_core::crc32c::crc32c;
 use sub_gridpack_core::format::{
     inspect_frame_levels, read_frame_directory, ERROR_MODE_ABS, ERROR_MODE_LOSSLESS,
-    FLAG_ORIGIN_BOTTOM_LEFT, FRAME_KIND_DELTA_PREV, FRAME_KIND_KEYFRAME, HEADER_LEN,
+    FLAG_ORIGIN_BOTTOM_LEFT, FRAME_KIND_DELTA_PREV, FRAME_KIND_KEYFRAME, HEADER_LEN, VERSION,
 };
 use sub_gridpack_core::{
-    decode_frame, decode_roi, encode_grid, encode_series, read_header, DecodeLevel, ErrorBound,
+    decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar, encode_grid,
+    encode_grid_scalar, encode_series, encode_series_scalar, read_header, DecodeLevel, ErrorBound,
     GridError, GridSpec, Roi,
 };
 
@@ -738,5 +739,89 @@ fn adversarial_headers_streams_and_non_finite_rejection() {
         let mut mutated = valid.clone();
         mutated[pos] ^= 0xFF;
         let _ = decode_frame(&mutated, 0, DecodeLevel::L3Full);
+    }
+}
+
+#[test]
+fn scalar_and_parallel_bit_exact_parity_across_modes_and_rois() {
+    assert_eq!(VERSION, 2);
+
+    // Multi-tile grids (including non-multiple edge tiles and 256-tile mode).
+    for &(w, h, tile_size) in &[(512u32, 384u32, 128u32), (300, 270, 64), (520, 515, 256)] {
+        let mut spec = base_spec(w, h);
+        let nd_bits = (-9999.0f32).to_bits();
+        spec.nodata_bits = Some(nd_bits);
+
+        let mut data = synth_terrain(w as usize, h as usize);
+        // Sprinkle NoData border + interior holes so bitmask path is tested under both modes.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if x < 3 || (x == y && x % 7 == 0) {
+                    data[y * w as usize + x] = f32::from_bits(nd_bits);
+                }
+            }
+        }
+
+        for bound in [ErrorBound::Abs(1e-3), ErrorBound::Rel(1e-4), ErrorBound::Lossless] {
+            let sgp_default = encode_grid(&spec, &data, bound, tile_size).unwrap();
+            let sgp_scalar = encode_grid_scalar(&spec, &data, bound, tile_size).unwrap();
+            assert_eq!(
+                sgp_default, sgp_scalar,
+                "encoded bytes mismatch (w={w}, h={h}, t={tile_size}, bound={bound:?})"
+            );
+            assert_eq!(read_header(&sgp_default).unwrap().version, VERSION);
+
+            for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+                let f_def = decode_frame(&sgp_default, 0, level).unwrap();
+                let f_sca = decode_frame_scalar(&sgp_default, 0, level).unwrap();
+                assert_eq!(f_def.width, f_sca.width);
+                assert_eq!(f_def.height, f_sca.height);
+                for (i, (&a, &b)) in f_def.values.iter().zip(f_sca.values.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "frame decode mismatch at {i} (w={w}, h={h}, t={tile_size}, {bound:?}, {level:?})"
+                    );
+                }
+
+                let (lw, lh) = (f_def.width, f_def.height);
+                let roi = Roi {
+                    x: lw / 5,
+                    y: lh / 5,
+                    width: (lw * 3 / 5).max(1),
+                    height: (lh * 3 / 5).max(1),
+                };
+                let r_def = decode_roi(&sgp_default, 0, roi, level).unwrap();
+                let r_sca = decode_roi_scalar(&sgp_default, 0, roi, level).unwrap();
+                for (i, (&a, &b)) in r_def.values.iter().zip(r_sca.values.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "ROI scalar/parallel mismatch at {i}");
+                }
+                let cropped = crop_level(&f_def.values, f_def.width, roi);
+                for (i, (&a, &b)) in r_def.values.iter().zip(cropped.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "ROI crop mismatch at {i}");
+                }
+            }
+        }
+    }
+
+    // Multi-frame P-frame series parity.
+    let w = 256u32;
+    let h = 192u32;
+    let spec = base_spec(w, h);
+    let f0 = synth_terrain(w as usize, h as usize);
+    let f1: Vec<f32> = f0.iter().enumerate().map(|(i, &v)| v + 0.05 * ((i & 31) as f32)).collect();
+    let f2: Vec<f32> = f1.iter().enumerate().map(|(i, &v)| v - 0.03 * ((i & 15) as f32)).collect();
+    let frames = [f0.as_slice(), f1.as_slice(), f2.as_slice()];
+
+    let s_def = encode_series(&spec, &frames, ErrorBound::Abs(1e-3), 64, 0).unwrap();
+    let s_sca = encode_series_scalar(&spec, &frames, ErrorBound::Abs(1e-3), 64, 0).unwrap();
+    assert_eq!(s_def, s_sca);
+
+    for f in 0..3u32 {
+        let d_def = decode_frame(&s_def, f, DecodeLevel::L3Full).unwrap();
+        let d_sca = decode_frame_scalar(&s_def, f, DecodeLevel::L3Full).unwrap();
+        for (i, (&a, &b)) in d_def.values.iter().zip(d_sca.values.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "series frame {f} mismatch at {i}");
+        }
     }
 }

@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_GRIDPACK_VERSION_MAJOR 0
-#define SUB_GRIDPACK_VERSION_MINOR 1
+#define SUB_GRIDPACK_VERSION_MINOR 2
 #define SUB_GRIDPACK_VERSION_PATCH 0
-#define SUB_GRIDPACK_VERSION_STRING "0.1.0"
+#define SUB_GRIDPACK_VERSION_STRING "0.2.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_GRIDPACK_OK 0
@@ -67,7 +67,7 @@ typedef struct SubGridPackGridSpec {
  * Parsed metadata from the 64-byte SGP1 container header.
  */
 typedef struct SubGridPackHeaderInfo {
-    uint8_t  version;       /**< Container format version (1). */
+    uint8_t  version;       /**< Container format version (2). */
     uint8_t  flags;         /**< Bitmask of SUB_GRIDPACK_FLAG_* bits. */
     uint8_t  error_mode;    /**< SUB_GRIDPACK_MODE_ABS, _REL, or _LOSSLESS. */
     uint8_t  tile_shift;    /**< Log2 of tile dimension (6..=8 -> 64, 128, 256). */

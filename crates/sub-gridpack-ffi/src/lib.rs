@@ -684,7 +684,8 @@ mod tests {
                     sub_gridpack_header_info(sgp_ptr, sgp_len, &mut info),
                     SUB_GRIDPACK_OK
                 );
-                assert_eq!(info.version, 1);
+                assert_eq!(info.version, sub_gridpack_core::VERSION);
+                assert_eq!(info.version, 2);
                 assert_eq!(info.width, w);
                 assert_eq!(info.height, h);
                 assert_eq!(info.frame_count, 1);

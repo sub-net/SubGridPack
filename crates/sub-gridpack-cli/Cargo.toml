@@ -16,4 +16,4 @@ name = "sub-gridpack"
 path = "src/main.rs"
 
 [dependencies]
-sub-gridpack-core = { path = "../sub-gridpack-core" }
+sub-gridpack-core = { path = "../sub-gridpack-core", features = ["parallel"] }

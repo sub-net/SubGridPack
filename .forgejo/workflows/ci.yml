@@ -20,31 +20,35 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          cargo check --locked -p sub-gridpack-core
+          cargo check --locked --no-default-features -p sub-gridpack-core
+          cargo check --locked -p sub-gridpack-core --features parallel
           cargo check --locked -p sub-gridpack-cli
           cargo check --locked -p sub-gridpack-ffi
           cargo check --locked -p sub-gridpack-wasm
           targets="$(rustup target list --installed 2>/dev/null || true)"
           case "${targets}" in
             *wasm32-unknown-unknown*)
-              cargo check --locked -p sub-gridpack-core --target wasm32-unknown-unknown
+              cargo check --locked --no-default-features -p sub-gridpack-core --target wasm32-unknown-unknown
               cargo check --locked -p sub-gridpack-wasm --target wasm32-unknown-unknown
               ;;
           esac
           case "${targets}" in
             *x86_64-unknown-none*)
-              cargo check --locked -p sub-gridpack-core --target x86_64-unknown-none
+              cargo check --locked --no-default-features -p sub-gridpack-core --target x86_64-unknown-none
               ;;
           esac
       - name: cargo clippy --locked
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --no-default-features -p sub-gridpack-core --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: cargo test --locked --workspace
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --no-default-features -p sub-gridpack-core --no-fail-fast
+          cargo test --locked -p sub-gridpack-core --features parallel --no-fail-fast
           cargo test --locked --workspace --no-fail-fast
       - name: Build release CLI and FFI
         run: |

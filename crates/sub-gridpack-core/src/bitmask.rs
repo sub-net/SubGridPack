@@ -8,7 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::rans::{
-    decode_rans, encode_rans, read_u32_varint, write_u32_varint, RansError, MAX_DECODE_LEN,
+    decode_rans_into, encode_rans_with_scratch, read_u32_varint, write_u32_varint, RansEncScratch,
+    RansError, RansScratch, MAX_DECODE_LEN,
 };
 
 const MODE_ALL_ZERO: u8 = 0x00;
@@ -16,22 +17,32 @@ const MODE_ALL_ONE: u8 = 0x01;
 const MODE_RLE_RANS: u8 = 0x02;
 const MODE_PACKED_RANS: u8 = 0x03;
 
-/// Extract a packed LSB-first validity bitmask from `values`.
+/// Extract a packed LSB-first validity bitmask from `values` into `out`,
+/// reusing `out`'s existing capacity.
 ///
 /// Bit `i` is `1` when `values[i]` is finite and does not match `nodata_bits`
 /// (if provided), and `0` otherwise. Trailing padding bits in the final byte
-/// are cleared to `0`. Returns `(packed_lsb_bytes, has_any_nodata)`.
-#[must_use]
-pub fn extract_nodata_mask(values: &[f32], nodata_bits: Option<u32>) -> (Vec<u8>, bool) {
+/// are cleared to `0`. Returns `has_any_nodata`.
+pub fn extract_nodata_mask_into(
+    values: &[f32],
+    nodata_bits: Option<u32>,
+    out: &mut Vec<u8>,
+) -> bool {
     let n = values.len();
     if n == 0 {
-        return (Vec::new(), false);
+        out.clear();
+        return false;
     }
 
-    let mut mask = vec![0u8; n.div_ceil(8)];
-    let mut has_any_nodata = false;
+    let byte_len = n.div_ceil(8);
+    if out.len() < byte_len {
+        out.resize(byte_len, 0);
+    } else {
+        out.truncate(byte_len);
+    }
 
-    for (byte_idx, chunk) in values.chunks(8).enumerate() {
+    let mut has_any_nodata = false;
+    for (dst, chunk) in out.iter_mut().zip(values.chunks(8)) {
         let mut byte = 0u8;
         for (bit, &v) in chunk.iter().enumerate() {
             let is_nodata = !v.is_finite() || nodata_bits.is_some_and(|nd| v.to_bits() == nd);
@@ -41,10 +52,22 @@ pub fn extract_nodata_mask(values: &[f32], nodata_bits: Option<u32>) -> (Vec<u8>
                 byte |= 1u8 << bit;
             }
         }
-        mask[byte_idx] = byte;
+        *dst = byte;
     }
 
-    (mask, has_any_nodata)
+    has_any_nodata
+}
+
+/// Extract a packed LSB-first validity bitmask from `values`.
+///
+/// Bit `i` is `1` when `values[i]` is finite and does not match `nodata_bits`
+/// (if provided), and `0` otherwise. Trailing padding bits in the final byte
+/// are cleared to `0`. Returns `(packed_lsb_bytes, has_any_nodata)`.
+#[must_use]
+pub fn extract_nodata_mask(values: &[f32], nodata_bits: Option<u32>) -> (Vec<u8>, bool) {
+    let mut mask = Vec::new();
+    let has_any = extract_nodata_mask_into(values, nodata_bits, &mut mask);
+    (mask, has_any)
 }
 
 #[inline(always)]
@@ -174,11 +197,19 @@ pub fn apply_nodata_mask(values: &mut [f32], mask_bytes: &[u8], nodata_bits: u32
     }
 }
 
-/// Encode a packed LSB-first bitmask of `num_cells` bits using RLE + Recoil rANS.
+/// Encode a packed LSB-first bitmask of `num_cells` bits into `out` (cleared
+/// first) using RLE + Recoil rANS, reusing `scratch` and `out`.
 ///
 /// Automatically selects the most compact representation among constant all-0,
-/// constant all-1, RLE + Recoil rANS, and direct packed Recoil rANS.
-pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, RansError> {
+/// constant all-1, RLE + Recoil rANS, and direct packed Recoil rANS. Constant
+/// all-valid and all-NoData masks hit a zero-allocation 1-byte fast path.
+pub fn encode_bitmask_with_scratch(
+    mask_bytes: &[u8],
+    num_cells: usize,
+    scratch: &mut RansEncScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), RansError> {
+    out.clear();
     if num_cells > MAX_DECODE_LEN {
         return Err(RansError::LengthMismatch);
     }
@@ -187,7 +218,7 @@ pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, Ra
         return Err(RansError::LengthMismatch);
     }
     if num_cells == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let rem_bits = num_cells & 7;
@@ -223,10 +254,12 @@ pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, Ra
     }
 
     if all_zero {
-        return Ok(vec![MODE_ALL_ZERO]);
+        out.push(MODE_ALL_ZERO);
+        return Ok(());
     }
     if all_one {
-        return Ok(vec![MODE_ALL_ONE]);
+        out.push(MODE_ALL_ONE);
+        return Ok(());
     }
 
     // Extract alternating bit runs as varint(run_len - 1) byte stream.
@@ -258,12 +291,13 @@ pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, Ra
     }
 
     let rle_splits: u16 = if rle_stream.len() >= 16_384 { 16 } else { 1 };
-    let rle_rans = encode_rans(&rle_stream, rle_splits)?;
-    let mut rle_encoded = Vec::with_capacity(2 + 5 + rle_rans.len());
-    rle_encoded.push(MODE_RLE_RANS);
-    rle_encoded.push(initial_bit);
-    write_u32_varint(&mut rle_encoded, rle_stream.len() as u32);
-    rle_encoded.extend_from_slice(&rle_rans);
+    let mut rans_buf = Vec::new();
+    encode_rans_with_scratch(&rle_stream, rle_splits, scratch, &mut rans_buf)?;
+    out.reserve(2 + 5 + rans_buf.len());
+    out.push(MODE_RLE_RANS);
+    out.push(initial_bit);
+    write_u32_varint(out, rle_stream.len() as u32);
+    out.extend_from_slice(&rans_buf);
 
     // For dense random masks where RLE expands beyond packed bytes, compare against
     // direct Recoil rANS over the masked packed byte slice and pick the smaller one.
@@ -275,21 +309,38 @@ pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, Ra
             }
         }
         let packed_splits: u16 = if clean.len() >= 16_384 { 16 } else { 1 };
-        let packed_rans = encode_rans(&clean, packed_splits)?;
-        if 1 + packed_rans.len() < rle_encoded.len() {
-            let mut packed_encoded = Vec::with_capacity(1 + packed_rans.len());
-            packed_encoded.push(MODE_PACKED_RANS);
-            packed_encoded.extend_from_slice(&packed_rans);
-            return Ok(packed_encoded);
+        encode_rans_with_scratch(&clean, packed_splits, scratch, &mut rans_buf)?;
+        if 1 + rans_buf.len() < out.len() {
+            out.clear();
+            out.reserve(1 + rans_buf.len());
+            out.push(MODE_PACKED_RANS);
+            out.extend_from_slice(&rans_buf);
         }
     }
 
-    Ok(rle_encoded)
+    Ok(())
 }
 
-/// Decode a bitmask encoded with [`encode_bitmask`] back into packed LSB-first bytes
-/// of length `num_cells.div_ceil(8)`, with trailing padding bits cleared to `0`.
-pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansError> {
+/// Encode a packed LSB-first bitmask of `num_cells` bits using RLE + Recoil rANS.
+///
+/// Convenience wrapper around [`encode_bitmask_with_scratch`].
+pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, RansError> {
+    let mut scratch = RansEncScratch::new();
+    let mut out = Vec::new();
+    encode_bitmask_with_scratch(mask_bytes, num_cells, &mut scratch, &mut out)?;
+    Ok(out)
+}
+
+/// Decode a bitmask encoded with [`encode_bitmask`] directly into `out`,
+/// reusing `scratch` and `out`'s existing allocation.
+///
+/// Constant all-0 / all-1 masks avoid rANS decoding completely.
+pub fn decode_bitmask_into(
+    encoded: &[u8],
+    num_cells: usize,
+    scratch: &mut RansScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), RansError> {
     if num_cells > MAX_DECODE_LEN {
         return Err(RansError::LengthMismatch);
     }
@@ -297,7 +348,8 @@ pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansE
         if !encoded.is_empty() {
             return Err(RansError::LengthMismatch);
         }
-        return Ok(Vec::new());
+        out.clear();
+        return Ok(());
     }
     let expected_bytes = num_cells.div_ceil(8);
     let rem_bits = num_cells & 7;
@@ -313,19 +365,32 @@ pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansE
             if encoded.len() != 1 {
                 return Err(RansError::CorruptStream);
             }
-            Ok(vec![0u8; expected_bytes])
+            if out.len() >= expected_bytes {
+                out.truncate(expected_bytes);
+                out.fill(0);
+            } else {
+                out.clear();
+                out.resize(expected_bytes, 0);
+            }
+            Ok(())
         }
         MODE_ALL_ONE => {
             if encoded.len() != 1 {
                 return Err(RansError::CorruptStream);
             }
-            let mut out = vec![0xFFu8; expected_bytes];
+            if out.len() >= expected_bytes {
+                out.truncate(expected_bytes);
+                out.fill(0xFF);
+            } else {
+                out.clear();
+                out.resize(expected_bytes, 0xFF);
+            }
             if rem_bits != 0 {
                 if let Some(last) = out.last_mut() {
                     *last = last_mask;
                 }
             }
-            Ok(out)
+            Ok(())
         }
         MODE_RLE_RANS => {
             let initial_bit = *encoded.get(1).ok_or(RansError::TruncatedStream)?;
@@ -338,16 +403,26 @@ pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansE
             if rle_len == 0 || rle_len > num_cells.saturating_add(4) {
                 return Err(RansError::CorruptStream);
             }
-            let rle_bytes = decode_rans(&encoded[pos..], rle_len)?;
+            let mut rle_bytes = Vec::new();
+            decode_rans_into(&encoded[pos..], rle_len, scratch, &mut rle_bytes)?;
 
-            let mut out = vec![0u8; expected_bytes];
+            if out.len() >= expected_bytes {
+                out.truncate(expected_bytes);
+                out.fill(0);
+            } else {
+                out.clear();
+                out.resize(expected_bytes, 0);
+            }
+
             let mut rpos = 0usize;
             let mut bit_idx = 0usize;
             let mut cur_bit = initial_bit;
 
             while rpos < rle_bytes.len() {
                 let run_minus_one = read_u32_varint(&rle_bytes, &mut rpos)? as usize;
-                let run_len = run_minus_one.checked_add(1).ok_or(RansError::CorruptStream)?;
+                let run_len = run_minus_one
+                    .checked_add(1)
+                    .ok_or(RansError::CorruptStream)?;
                 let next_idx = bit_idx
                     .checked_add(run_len)
                     .ok_or(RansError::CorruptStream)?;
@@ -356,7 +431,7 @@ pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansE
                 }
 
                 if cur_bit != 0 {
-                    set_bit_range(&mut out, bit_idx, run_len);
+                    set_bit_range(out, bit_idx, run_len);
                 }
                 bit_idx = next_idx;
                 cur_bit ^= 1;
@@ -365,10 +440,10 @@ pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansE
             if bit_idx != num_cells {
                 return Err(RansError::CorruptStream);
             }
-            Ok(out)
+            Ok(())
         }
         MODE_PACKED_RANS => {
-            let out = decode_rans(&encoded[1..], expected_bytes)?;
+            decode_rans_into(&encoded[1..], expected_bytes, scratch, out)?;
             if rem_bits != 0 {
                 if let Some(&last) = out.last() {
                     if (last & !last_mask) != 0 {
@@ -376,10 +451,19 @@ pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansE
                     }
                 }
             }
-            Ok(out)
+            Ok(())
         }
         _ => Err(RansError::CorruptStream),
     }
+}
+
+/// Decode a bitmask encoded with [`encode_bitmask`] back into packed LSB-first bytes
+/// of length `num_cells.div_ceil(8)`, with trailing padding bits cleared to `0`.
+pub fn decode_bitmask(encoded: &[u8], num_cells: usize) -> Result<Vec<u8>, RansError> {
+    let mut scratch = RansScratch::new();
+    let mut out = Vec::new();
+    decode_bitmask_into(encoded, num_cells, &mut scratch, &mut out)?;
+    Ok(out)
 }
 
 /// Set `len` consecutive bits starting at `start` to `1` in `out`.
@@ -488,6 +572,11 @@ mod tests {
         assert_eq!(encode_bitmask(&[], 0).unwrap(), Vec::<u8>::new());
         assert_eq!(decode_bitmask(&[], 0).unwrap(), Vec::<u8>::new());
 
+        let mut enc_scratch = RansEncScratch::new();
+        let mut dec_scratch = RansScratch::new();
+        let mut enc_buf = Vec::new();
+        let mut dec_buf = Vec::new();
+
         for num_cells in [1usize, 7, 8, 9, 13, 63, 64, 65, 1023, 16_384] {
             let byte_len = num_cells.div_ceil(8);
             let rem = num_cells & 7;
@@ -496,23 +585,29 @@ mod tests {
             // All valid.
             let mut all_one = vec![0xFFu8; byte_len];
             *all_one.last_mut().unwrap() = last_mask;
-            let enc = encode_bitmask(&all_one, num_cells).unwrap();
-            assert_eq!(enc, vec![MODE_ALL_ONE]);
-            assert_eq!(decode_bitmask(&enc, num_cells).unwrap(), all_one);
+            encode_bitmask_with_scratch(&all_one, num_cells, &mut enc_scratch, &mut enc_buf)
+                .unwrap();
+            assert_eq!(enc_buf, vec![MODE_ALL_ONE]);
+            decode_bitmask_into(&enc_buf, num_cells, &mut dec_scratch, &mut dec_buf).unwrap();
+            assert_eq!(dec_buf, all_one);
 
             // All NoData.
             let all_zero = vec![0u8; byte_len];
-            let enc_z = encode_bitmask(&all_zero, num_cells).unwrap();
-            assert_eq!(enc_z, vec![MODE_ALL_ZERO]);
-            assert_eq!(decode_bitmask(&enc_z, num_cells).unwrap(), all_zero);
+            encode_bitmask_with_scratch(&all_zero, num_cells, &mut enc_scratch, &mut enc_buf)
+                .unwrap();
+            assert_eq!(enc_buf, vec![MODE_ALL_ZERO]);
+            decode_bitmask_into(&enc_buf, num_cells, &mut dec_scratch, &mut dec_buf).unwrap();
+            assert_eq!(dec_buf, all_zero);
 
             // Sparse NoData holes.
             let mut sparse = all_one.clone();
             for i in (0..num_cells).step_by(37) {
                 sparse[i >> 3] &= !(1u8 << (i & 7));
             }
-            let enc_s = encode_bitmask(&sparse, num_cells).unwrap();
-            assert_eq!(decode_bitmask(&enc_s, num_cells).unwrap(), sparse);
+            encode_bitmask_with_scratch(&sparse, num_cells, &mut enc_scratch, &mut enc_buf)
+                .unwrap();
+            decode_bitmask_into(&enc_buf, num_cells, &mut dec_scratch, &mut dec_buf).unwrap();
+            assert_eq!(dec_buf, sparse);
 
             // Dense pseudo-random mask.
             let mut dense = vec![0u8; byte_len];
@@ -522,8 +617,10 @@ mod tests {
                 *b = (st >> 24) as u8;
             }
             *dense.last_mut().unwrap() &= last_mask;
-            let enc_d = encode_bitmask(&dense, num_cells).unwrap();
-            assert_eq!(decode_bitmask(&enc_d, num_cells).unwrap(), dense);
+            encode_bitmask_with_scratch(&dense, num_cells, &mut enc_scratch, &mut enc_buf)
+                .unwrap();
+            decode_bitmask_into(&enc_buf, num_cells, &mut dec_scratch, &mut dec_buf).unwrap();
+            assert_eq!(dec_buf, dense);
         }
     }
 
@@ -531,13 +628,25 @@ mod tests {
     fn rejects_corrupt_bitmask_streams() {
         assert_eq!(decode_bitmask(&[], 8), Err(RansError::TruncatedStream));
         assert_eq!(decode_bitmask(&[0x00], 0), Err(RansError::LengthMismatch));
-        assert_eq!(decode_bitmask(&[0x00, 0x00], 8), Err(RansError::CorruptStream));
-        assert_eq!(decode_bitmask(&[0x01, 0x00], 8), Err(RansError::CorruptStream));
+        assert_eq!(
+            decode_bitmask(&[0x00, 0x00], 8),
+            Err(RansError::CorruptStream)
+        );
+        assert_eq!(
+            decode_bitmask(&[0x01, 0x00], 8),
+            Err(RansError::CorruptStream)
+        );
         assert_eq!(decode_bitmask(&[0xFF], 8), Err(RansError::CorruptStream));
         // Invalid initial_bit = 2.
-        assert_eq!(decode_bitmask(&[MODE_RLE_RANS, 2, 1, 0], 8), Err(RansError::CorruptStream));
+        assert_eq!(
+            decode_bitmask(&[MODE_RLE_RANS, 2, 1, 0], 8),
+            Err(RansError::CorruptStream)
+        );
         // Truncated RLE stream.
-        assert_eq!(decode_bitmask(&[MODE_RLE_RANS, 1], 8), Err(RansError::TruncatedStream));
+        assert_eq!(
+            decode_bitmask(&[MODE_RLE_RANS, 1], 8),
+            Err(RansError::TruncatedStream)
+        );
 
         // Corrupt a real encoded sparse mask -> must error.
         let mut sparse = vec![0xFFu8; 128];

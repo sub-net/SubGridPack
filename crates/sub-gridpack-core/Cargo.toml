@@ -14,3 +14,10 @@ categories = ["compression", "science", "no-std"]
 [lib]
 path = "src/lib.rs"
 crate-type = ["lib"]
+
+[features]
+default = []
+parallel = ["dep:rayon"]
+
+[dependencies]
+rayon = { version = "1.10", optional = true }

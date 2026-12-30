@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use sub_gridpack_core::rans::{decode_rans_with_workers, encode_rans};
 use sub_gridpack_core::{
-    decode_frame, decode_roi, encode_grid, encode_series, DecodeLevel, ErrorBound, GridSpec, Roi,
+    decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar, encode_grid,
+    encode_grid_scalar, encode_series, encode_series_scalar, DecodeLevel, ErrorBound, GridSpec,
+    Roi,
 };
 
 use crate::inspect::inspect_container;
@@ -51,6 +53,7 @@ struct DemBenchResult {
     label: String,
     width: u32,
     height: u32,
+    tile_size: u32,
     raw_bytes: usize,
     packed_bytes: usize,
     ratio_vs_raw: f64,
@@ -59,13 +62,21 @@ struct DemBenchResult {
     zstd_decode_ms: Option<(f64, &'static str)>,
     l1_prefix_bytes: u64,
     l1_prefix_pct: f64,
-    encode_ms: f64,
-    decode_full_ms: f64,
-    decode_mb_s: f64,
+    encode_scalar_ms: f64,
+    encode_scalar_mb_s: f64,
+    encode_parallel_ms: f64,
+    encode_parallel_mb_s: f64,
+    decode_scalar_ms: f64,
+    decode_scalar_mb_s: f64,
+    decode_parallel_ms: f64,
+    decode_parallel_mb_s: f64,
     roi_size: Option<(u32, u32)>,
-    roi_decode_ms: Option<f64>,
+    roi_scalar_ms: Option<f64>,
+    roi_parallel_ms: Option<f64>,
     roi_speedup: Option<f64>,
+    roi_parallel_speedup: Option<f64>,
     roi_bit_exact: bool,
+    parallel_scalar_bit_exact: bool,
     max_abs_err: f32,
 }
 
@@ -78,8 +89,11 @@ struct SeriesBenchResult {
     ratio_vs_raw: f64,
     zstd_bytes: Option<usize>,
     ratio_vs_zstd: Option<f64>,
-    encode_ms: f64,
-    decode_last_ms: f64,
+    encode_scalar_ms: f64,
+    encode_parallel_ms: f64,
+    decode_last_scalar_ms: f64,
+    decode_last_parallel_ms: f64,
+    parallel_scalar_bit_exact: bool,
     max_abs_err: f32,
 }
 
@@ -107,10 +121,12 @@ pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
         (512, 512, 10)
     };
 
-    let dem1 = bench_dem(
+    let (dem1, _) = bench_dem(
         &format!("dem_{w1}x{h1}"),
         w1,
         h1,
+        opts.tile_size,
+        None,
         None,
         opts,
         warmup,
@@ -118,16 +134,31 @@ pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
     )?;
     print_dem_result(&dem1, opts.error_bound);
 
-    let dem2 = bench_dem(
+    let (dem2, dem2_zstd) = bench_dem(
         &format!("dem_{w2}x{h2}"),
         w2,
         h2,
+        opts.tile_size,
         Some((roi_w, roi_h)),
+        None,
         opts,
         warmup,
         rounds,
     )?;
     print_dem_result(&dem2, opts.error_bound);
+
+    let (dem2_t256, _) = bench_dem(
+        &format!("dem_{w2}x{h2}_t256"),
+        w2,
+        h2,
+        256,
+        None,
+        dem2_zstd.as_ref(),
+        opts,
+        warmup,
+        rounds,
+    )?;
+    print_dem_result(&dem2_t256, opts.error_bound);
 
     let series = bench_flood_series(fw, fh, fcount, opts)?;
     print_series_result(&series, opts.error_bound);
@@ -139,21 +170,24 @@ pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
     print_recoil_result(&recoil);
 
     if opts.check_gates {
-        check_gates(&dem1, &dem2, &series, &recoil, opts)?;
+        check_gates(&dem1, &dem2, &dem2_t256, &series, &recoil, opts)?;
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_dem(
     label: &str,
     width: u32,
     height: u32,
+    tile_size: u32,
     roi_dims: Option<(u32, u32)>,
+    cached_zstd: Option<&ZstdResult>,
     opts: MeasureOptions,
     warmup: usize,
     rounds: usize,
-) -> Result<DemBenchResult, String> {
+) -> Result<(DemBenchResult, Option<ZstdResult>), String> {
     let values = generate_synthetic_dem(width, height, opts.nodata_border, DEFAULT_NODATA_BITS);
     let raw_bytes = values.len() * 4;
     let spec = GridSpec {
@@ -171,25 +205,65 @@ fn bench_dem(
         },
     };
 
-    let t_enc = Instant::now();
-    let sgp = encode_grid(&spec, &values, ErrorBound::Abs(opts.error_bound), opts.tile_size)
-        .map_err(|e| format!("{label} encode failed: {e}"))?;
-    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    let bound = ErrorBound::Abs(opts.error_bound);
+    let sgp = encode_grid_scalar(&spec, &values, bound, tile_size)
+        .map_err(|e| format!("{label} scalar encode failed: {e}"))?;
+    let sgp_parallel = encode_grid(&spec, &values, bound, tile_size)
+        .map_err(|e| format!("{label} parallel encode failed: {e}"))?;
+    if sgp != sgp_parallel {
+        return Err(format!(
+            "{label}: parallel encode bytes differ from scalar encode ({} B vs {} B)",
+            sgp_parallel.len(),
+            sgp.len()
+        ));
+    }
+
+    let enc_warmup = if opts.quick { 0 } else { 1 };
+    let enc_rounds = if opts.quick { 1 } else { 3 };
+    let encode_scalar_ms = median_ms(enc_warmup, enc_rounds, || {
+        let out = encode_grid_scalar(&spec, &values, bound, tile_size)
+            .expect("encode_grid_scalar");
+        black_box(out.len());
+    });
+    let encode_parallel_ms = median_ms(enc_warmup, enc_rounds, || {
+        let out = encode_grid(&spec, &values, bound, tile_size).expect("encode_grid");
+        black_box(out.len());
+    });
+    let encode_scalar_mb_s = mb_per_s(raw_bytes, encode_scalar_ms);
+    let encode_parallel_mb_s = mb_per_s(raw_bytes, encode_parallel_ms);
 
     let layout = inspect_container(&sgp)?;
-    let decoded = decode_frame(&sgp, 0, DecodeLevel::L3Full)
-        .map_err(|e| format!("{label} decode failed: {e}"))?;
+    let decoded_scalar = decode_frame_scalar(&sgp, 0, DecodeLevel::L3Full)
+        .map_err(|e| format!("{label} scalar decode failed: {e}"))?;
+    let decoded_parallel = decode_frame(&sgp, 0, DecodeLevel::L3Full)
+        .map_err(|e| format!("{label} parallel decode failed: {e}"))?;
 
-    let max_abs_err = compute_max_abs_err(&values, &decoded.values, spec.nodata_bits)?;
+    let parallel_scalar_bit_exact =
+        slices_bit_exact(&decoded_scalar.values, &decoded_parallel.values);
+    if !parallel_scalar_bit_exact {
+        return Err(format!(
+            "{label}: parallel full-frame decode is not bit-identical to scalar decode"
+        ));
+    }
 
-    let decode_full_ms = median_ms(warmup, rounds, || {
+    let max_abs_err = compute_max_abs_err(&values, &decoded_scalar.values, spec.nodata_bits)?;
+
+    let decode_scalar_ms = median_ms(warmup, rounds, || {
+        let d = decode_frame_scalar(&sgp, 0, DecodeLevel::L3Full).expect("decode_frame_scalar");
+        black_box(d.values.len());
+    });
+    let decode_scalar_mb_s = mb_per_s(raw_bytes, decode_scalar_ms);
+
+    let decode_parallel_ms = median_ms(warmup, rounds, || {
         let d = decode_frame(&sgp, 0, DecodeLevel::L3Full).expect("decode_frame");
         black_box(d.values.len());
     });
-    let decode_mb_s = ((raw_bytes as f64) / 1_000_000.0) / (decode_full_ms / 1000.0).max(1e-9);
+    let decode_parallel_mb_s = mb_per_s(raw_bytes, decode_parallel_ms);
 
-    let mut roi_decode_ms = None;
+    let mut roi_scalar_ms = None;
+    let mut roi_parallel_ms = None;
     let mut roi_speedup = None;
+    let mut roi_parallel_speedup = None;
     let mut roi_bit_exact = true;
 
     if let Some((rw, rh)) = roi_dims {
@@ -202,32 +276,52 @@ fn bench_dem(
             width: rw,
             height: rh,
         };
-        let roi_grid = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full)
-            .map_err(|e| format!("{label} ROI decode failed: {e}"))?;
+        let roi_scalar = decode_roi_scalar(&sgp, 0, roi, DecodeLevel::L3Full)
+            .map_err(|e| format!("{label} scalar ROI decode failed: {e}"))?;
+        let roi_parallel = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full)
+            .map_err(|e| format!("{label} parallel ROI decode failed: {e}"))?;
 
-        roi_bit_exact = verify_roi_crop_exact(&decoded.values, width, roi, &roi_grid.values);
+        roi_bit_exact = verify_roi_crop_exact(&decoded_scalar.values, width, roi, &roi_scalar.values);
         if !roi_bit_exact {
-            return Err(format!("{label}: ROI decode mismatch vs full-frame crop"));
+            return Err(format!("{label}: scalar ROI decode mismatch vs full-frame crop"));
+        }
+        if !slices_bit_exact(&roi_scalar.values, &roi_parallel.values) {
+            return Err(format!(
+                "{label}: parallel ROI decode is not bit-identical to scalar ROI decode"
+            ));
         }
 
-        let ms = median_ms(warmup, rounds, || {
+        let s_ms = median_ms(warmup, rounds, || {
+            let r = decode_roi_scalar(&sgp, 0, roi, DecodeLevel::L3Full)
+                .expect("decode_roi_scalar");
+            black_box(r.values.len());
+        });
+        let p_ms = median_ms(warmup, rounds, || {
             let r = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full).expect("decode_roi");
             black_box(r.values.len());
         });
-        roi_decode_ms = Some(ms);
-        roi_speedup = Some(decode_full_ms / ms.max(1e-9));
+        roi_scalar_ms = Some(s_ms);
+        roi_parallel_ms = Some(p_ms);
+        roi_speedup = Some(decode_scalar_ms / s_ms.max(1e-9));
+        roi_parallel_speedup = Some(decode_parallel_ms / p_ms.max(1e-9));
     }
 
-    let raw_le = f32_slice_to_le_bytes(&values);
-    let zstd = zstd_baseline(&raw_le, label, warmup, rounds);
+    let zstd = match cached_zstd {
+        Some(z) => Some(*z),
+        None => {
+            let raw_le = f32_slice_to_le_bytes(&values);
+            zstd_baseline(&raw_le, label, warmup, rounds)
+        }
+    };
     let zstd_bytes = zstd.as_ref().map(|z| z.bytes);
     let ratio_vs_zstd = zstd_bytes.map(|zb| (zb as f64) / (sgp.len() as f64));
-    let zstd_decode_ms = zstd.map(|z| (z.decode_median_ms, z.timer));
+    let zstd_decode_ms = zstd.as_ref().map(|z| (z.decode_median_ms, z.timer));
 
-    Ok(DemBenchResult {
+    let result = DemBenchResult {
         label: label.to_string(),
         width,
         height,
+        tile_size,
         raw_bytes,
         packed_bytes: sgp.len(),
         ratio_vs_raw: (raw_bytes as f64) / (sgp.len() as f64),
@@ -236,15 +330,24 @@ fn bench_dem(
         zstd_decode_ms,
         l1_prefix_bytes: layout.frame0_l1_prefix_end,
         l1_prefix_pct: layout.l1_preview_pct(),
-        encode_ms,
-        decode_full_ms,
-        decode_mb_s,
+        encode_scalar_ms,
+        encode_scalar_mb_s,
+        encode_parallel_ms,
+        encode_parallel_mb_s,
+        decode_scalar_ms,
+        decode_scalar_mb_s,
+        decode_parallel_ms,
+        decode_parallel_mb_s,
         roi_size: roi_dims,
-        roi_decode_ms,
+        roi_scalar_ms,
+        roi_parallel_ms,
         roi_speedup,
+        roi_parallel_speedup,
         roi_bit_exact,
+        parallel_scalar_bit_exact,
         max_abs_err,
-    })
+    };
+    Ok((result, zstd))
 }
 
 fn bench_flood_series(
@@ -267,27 +370,50 @@ fn bench_flood_series(
         nodata_bits: None,
     };
 
-    let t_enc = Instant::now();
-    let sgp = encode_series(
-        &spec,
-        &refs,
-        ErrorBound::Abs(opts.error_bound),
-        opts.tile_size,
-        frames,
-    )
-    .map_err(|e| format!("flood series encode failed: {e}"))?;
-    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    let bound = ErrorBound::Abs(opts.error_bound);
+    let t_enc_s = Instant::now();
+    let sgp = encode_series_scalar(&spec, &refs, bound, opts.tile_size, frames)
+        .map_err(|e| format!("flood series scalar encode failed: {e}"))?;
+    let encode_scalar_ms = t_enc_s.elapsed().as_secs_f64() * 1000.0;
+
+    let t_enc_p = Instant::now();
+    let sgp_par = encode_series(&spec, &refs, bound, opts.tile_size, frames)
+        .map_err(|e| format!("flood series parallel encode failed: {e}"))?;
+    let encode_parallel_ms = t_enc_p.elapsed().as_secs_f64() * 1000.0;
+    if sgp != sgp_par {
+        return Err(format!(
+            "flood_series: parallel encode bytes differ from scalar encode ({} B vs {} B)",
+            sgp_par.len(),
+            sgp.len()
+        ));
+    }
 
     let mut max_abs_err = 0.0f32;
-    let mut decode_last_ms = 0.0f64;
+    let mut decode_last_scalar_ms = 0.0f64;
+    let mut decode_last_parallel_ms = 0.0f64;
+    let parallel_scalar_bit_exact = true;
     for (idx, frame) in series.iter().enumerate() {
         let t0 = Instant::now();
-        let dec = decode_frame(&sgp, idx as u32, DecodeLevel::L3Full)
-            .map_err(|e| format!("flood frame {idx} decode failed: {e}"))?;
-        if idx + 1 == series.len() {
-            decode_last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let dec_s = decode_frame_scalar(&sgp, idx as u32, DecodeLevel::L3Full)
+            .map_err(|e| format!("flood frame {idx} scalar decode failed: {e}"))?;
+        let s_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let dec_p = decode_frame(&sgp, idx as u32, DecodeLevel::L3Full)
+            .map_err(|e| format!("flood frame {idx} parallel decode failed: {e}"))?;
+        let p_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        if !slices_bit_exact(&dec_s.values, &dec_p.values) {
+            return Err(format!(
+                "flood frame {idx}: parallel decode not bit-identical to scalar decode"
+            ));
         }
-        let err = compute_max_abs_err(frame, &dec.values, None)?;
+
+        if idx + 1 == series.len() {
+            decode_last_scalar_ms = s_ms;
+            decode_last_parallel_ms = p_ms;
+        }
+        let err = compute_max_abs_err(frame, &dec_s.values, None)?;
         if err > max_abs_err {
             max_abs_err = err;
         }
@@ -311,8 +437,11 @@ fn bench_flood_series(
         ratio_vs_raw: (raw_bytes as f64) / (sgp.len() as f64),
         zstd_bytes,
         ratio_vs_zstd,
-        encode_ms,
-        decode_last_ms,
+        encode_scalar_ms,
+        encode_parallel_ms,
+        decode_last_scalar_ms,
+        decode_last_parallel_ms,
+        parallel_scalar_bit_exact,
         max_abs_err,
     })
 }
@@ -322,7 +451,9 @@ fn bench_recoil_overhead(payload_bytes: usize) -> Result<RecoilBenchResult, Stri
     let mut payload = Vec::with_capacity(payload_bytes);
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     for _ in 0..payload_bytes {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let r = (state >> 48) as u16;
         let sym: u8 = if r < 42000 {
             128
@@ -362,7 +493,10 @@ fn bench_recoil_overhead(payload_bytes: usize) -> Result<RecoilBenchResult, Stri
 }
 
 fn print_dem_result(r: &DemBenchResult, eb: f32) {
-    println!("=== measure {} ({}x{}, eb={} m) ===", r.label, r.width, r.height, eb);
+    println!(
+        "=== measure {} ({}x{}, tile_size={}, eb={} m) ===",
+        r.label, r.width, r.height, r.tile_size, eb
+    );
     println!("raw_f32_bytes {}", r.raw_bytes);
     println!("sgp_bytes {}", r.packed_bytes);
     println!("ratio_vs_raw {:.2}x", r.ratio_vs_raw);
@@ -379,14 +513,28 @@ fn print_dem_result(r: &DemBenchResult, eb: f32) {
     }
     println!("l1_prefix_bytes {}", r.l1_prefix_bytes);
     println!("l1_prefix_pct {:.2}%", r.l1_prefix_pct);
-    println!("encode_ms {:.3}", r.encode_ms);
-    println!("decode_full_median_ms {:.3}", r.decode_full_ms);
-    println!("decode_full_throughput_mb_s {:.2}", r.decode_mb_s);
-    if let (Some((rw, rh)), Some(rms), Some(sp)) = (r.roi_size, r.roi_decode_ms, r.roi_speedup) {
-        println!("roi_{rw}x{rh}_decode_median_ms {rms:.3}");
+    println!("encode_scalar_ms {:.3}", r.encode_scalar_ms);
+    println!("encode_scalar_mb_s {:.2}", r.encode_scalar_mb_s);
+    println!("encode_parallel_ms {:.3}", r.encode_parallel_ms);
+    println!("encode_parallel_mb_s {:.2}", r.encode_parallel_mb_s);
+    println!("decode_scalar_ms {:.3}", r.decode_scalar_ms);
+    println!("decode_scalar_mb_s {:.2}", r.decode_scalar_mb_s);
+    println!("decode_parallel_ms {:.3}", r.decode_parallel_ms);
+    println!("decode_parallel_mb_s {:.2}", r.decode_parallel_mb_s);
+    if let (Some((rw, rh)), Some(s_ms), Some(p_ms), Some(sp), Some(psp)) = (
+        r.roi_size,
+        r.roi_scalar_ms,
+        r.roi_parallel_ms,
+        r.roi_speedup,
+        r.roi_parallel_speedup,
+    ) {
+        println!("roi_{rw}x{rh}_scalar_ms {s_ms:.3}");
+        println!("roi_{rw}x{rh}_parallel_ms {p_ms:.3}");
         println!("roi_speedup_vs_full {:.2}x", sp);
+        println!("roi_parallel_speedup_vs_full {:.2}x", psp);
         println!("roi_bit_exact {}", r.roi_bit_exact);
     }
+    println!("parallel_scalar_bit_exact {}", r.parallel_scalar_bit_exact);
     println!("max_abs_err_m {:.9}", r.max_abs_err);
     println!("error_bound_ok {}", r.max_abs_err <= eb);
 }
@@ -406,8 +554,14 @@ fn print_series_result(r: &SeriesBenchResult, eb: f32) {
         }
         _ => println!("zstd19 unavailable"),
     }
-    println!("encode_ms {:.3}", r.encode_ms);
-    println!("decode_last_frame_ms {:.3}", r.decode_last_ms);
+    println!("encode_scalar_ms {:.3}", r.encode_scalar_ms);
+    println!("encode_parallel_ms {:.3}", r.encode_parallel_ms);
+    println!("decode_last_frame_scalar_ms {:.3}", r.decode_last_scalar_ms);
+    println!(
+        "decode_last_frame_parallel_ms {:.3}",
+        r.decode_last_parallel_ms
+    );
+    println!("parallel_scalar_bit_exact {}", r.parallel_scalar_bit_exact);
     println!("max_abs_err_m {:.9}", r.max_abs_err);
     println!("error_bound_ok {}", r.max_abs_err <= eb);
 }
@@ -423,30 +577,36 @@ fn print_recoil_result(r: &RecoilBenchResult) {
 fn check_gates(
     dem1: &DemBenchResult,
     dem2: &DemBenchResult,
+    dem2_t256: &DemBenchResult,
     series: &SeriesBenchResult,
     recoil: &RecoilBenchResult,
     opts: MeasureOptions,
 ) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
 
-    // Error bound strictness across all runs.
-    if dem1.max_abs_err > opts.error_bound {
-        failures.push(format!(
-            "{} max_abs_err {} > {}",
-            dem1.label, dem1.max_abs_err, opts.error_bound
-        ));
-    }
-    if dem2.max_abs_err > opts.error_bound {
-        failures.push(format!(
-            "{} max_abs_err {} > {}",
-            dem2.label, dem2.max_abs_err, opts.error_bound
-        ));
+    // Error bound strictness and parallel-vs-scalar bit-exactness across all runs.
+    for dem in [dem1, dem2, dem2_t256] {
+        if dem.max_abs_err > opts.error_bound {
+            failures.push(format!(
+                "{} max_abs_err {} > {}",
+                dem.label, dem.max_abs_err, opts.error_bound
+            ));
+        }
+        if !dem.parallel_scalar_bit_exact {
+            failures.push(format!(
+                "{} parallel decode not bit-identical to scalar decode",
+                dem.label
+            ));
+        }
     }
     if series.max_abs_err > opts.error_bound {
         failures.push(format!(
             "flood_series max_abs_err {} > {}",
             series.max_abs_err, opts.error_bound
         ));
+    }
+    if !series.parallel_scalar_bit_exact {
+        failures.push("flood_series parallel decode not bit-identical to scalar decode".into());
     }
     if !dem2.roi_bit_exact {
         failures.push("ROI decode not bit-identical to full-frame crop".into());
@@ -456,7 +616,7 @@ fn check_gates(
     }
 
     // Section 5.2 quantitative gates.
-    for dem in [dem1, dem2] {
+    for dem in [dem1, dem2, dem2_t256] {
         if dem.ratio_vs_raw < 8.0 {
             failures.push(format!(
                 "{} ratio_vs_raw {:.2}x < 8.00x",
@@ -476,11 +636,12 @@ fn check_gates(
         }
     }
 
-    let best_mb_s = dem1.decode_mb_s.max(dem2.decode_mb_s);
-    if best_mb_s < 150.0 {
+    // Strictly gate single-core scalar decode throughput (never hide regressions behind parallel).
+    let best_scalar_mb_s = dem1.decode_scalar_mb_s.max(dem2.decode_scalar_mb_s);
+    if best_scalar_mb_s < 150.0 {
         failures.push(format!(
-            "decode_full_throughput_mb_s {:.2} MB/s < 150.00 MB/s (dem1={:.2}, dem2={:.2})",
-            best_mb_s, dem1.decode_mb_s, dem2.decode_mb_s
+            "decode_scalar_mb_s {:.2} MB/s < 150.00 MB/s (dem1={:.2}, dem2={:.2})",
+            best_scalar_mb_s, dem1.decode_scalar_mb_s, dem2.decode_scalar_mb_s
         ));
     }
 
@@ -509,6 +670,14 @@ fn check_gates(
         }
         Err(format!("{} benchmark gate(s) failed", failures.len()))
     }
+}
+
+fn mb_per_s(bytes: usize, ms: f64) -> f64 {
+    ((bytes as f64) / 1_000_000.0) / (ms / 1000.0).max(1e-9)
+}
+
+fn slices_bit_exact(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 pub fn compute_max_abs_err(
@@ -609,6 +778,7 @@ fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
     env::temp_dir().join(format!("sub-gridpack-{}-{seq}-{tag}.{ext}", process::id()))
 }
 
+#[derive(Clone, Copy)]
 struct ZstdResult {
     bytes: usize,
     decode_median_ms: f64,

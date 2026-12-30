@@ -4,10 +4,14 @@
 //! Combines a 3-level STZ stride-4 / stride-2 directional cubic-spline predictor
 //! (`arxiv:2509.01626`), uniform error-bounded quantization (and exact IEEE-754 XOR
 //! lossless mode), per-tile `NoData` bitmask separation, drift-free temporal P-frame
-//! coding, and a 4-way 16-bit-renorm Recoil interleaved rANS entropy backend
+//! coding, and an 8-way 16-bit-renorm Recoil interleaved rANS entropy backend
 //! (`arxiv:2306.12141`, `arxiv:1402.3392`).
+//!
+//! Default features are empty (`#![no_std]` + `alloc`, zero external dependencies).
+//! Enable the optional `parallel` feature (`rayon`) for multi-threaded tile encoding
+//! and decoding while retaining bit-identical `*_scalar` entry points.
 
-#![no_std]
+#![cfg_attr(not(feature = "parallel"), no_std)]
 #![forbid(unsafe_code)]
 extern crate alloc;
 
@@ -20,8 +24,9 @@ pub mod rans;
 pub mod stz;
 
 pub use codec::{
-    decode_frame, decode_roi, encode_grid, encode_series, read_header, DecodeLevel, DecodedGrid,
-    ErrorBound, GridSpec, Roi,
+    decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar, encode_grid,
+    encode_grid_scalar, encode_series, encode_series_scalar, read_header, DecodeLevel,
+    DecodedGrid, ErrorBound, GridSpec, Roi,
 };
 pub use error::GridError;
 pub use format::{

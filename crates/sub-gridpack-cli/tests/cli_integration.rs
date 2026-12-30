@@ -152,11 +152,13 @@ fn cli_pack_info_unpack_roi_verify_roundtrip() {
 
     let info_txt = run_ok(&["info", sgp.to_str().unwrap()]);
     assert!(info_txt.contains("magic SGP1"));
+    assert!(info_txt.contains("version 2"));
     assert!(info_txt.contains("dimensions 160x144"));
     assert!(info_txt.contains("has_nodata=true"));
 
     let info_json = run_ok(&["info", sgp.to_str().unwrap(), "--json"]);
     assert!(info_json.contains("\"magic\": \"SGP1\""));
+    assert!(info_json.contains("\"version\": 2"));
     assert!(info_json.contains("\"width\": 160"));
     assert!(info_json.contains("\"height\": 144"));
     assert!(info_json.contains("\"origin\": \"top_left\""));
@@ -321,9 +323,17 @@ fn cli_lossless_bottom_left_and_multiframe_series() {
 fn cli_measure_quick_succeeds() {
     let out = run_ok(&["measure", "--quick"]);
     assert!(out.contains("=== measure dem_256x256"));
-    assert!(out.contains("=== measure dem_512x512"));
+    assert!(out.contains("=== measure dem_512x512 "));
+    assert!(out.contains("=== measure dem_512x512_t256"));
     assert!(out.contains("=== measure flood_series"));
     assert!(out.contains("=== measure recoil_splits"));
+    assert!(out.contains("encode_scalar_mb_s"));
+    assert!(out.contains("encode_parallel_mb_s"));
+    assert!(out.contains("decode_scalar_mb_s"));
+    assert!(out.contains("decode_parallel_mb_s"));
+    assert!(out.contains("roi_64x64_scalar_ms"));
+    assert!(out.contains("roi_64x64_parallel_ms"));
+    assert!(out.contains("parallel_scalar_bit_exact true"));
     assert!(out.contains("error_bound_ok true"));
     assert!(out.contains("roi_bit_exact true"));
     assert!(out.contains("recoil_4worker_exact true"));
