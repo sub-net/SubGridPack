@@ -9,11 +9,11 @@ use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use sub_gridpack_core::rans::{decode_rans_with_workers, encode_rans};
+use sub_gridpack_core::rans::{decode_rans_with_workers, encode_rans, RansScratch};
 use sub_gridpack_core::{DecodeLevel, ErrorBound, GridSpec, Roi};
-
-use crate::dispatch::{
-    active_isa_dispatch, decode_frame, decode_frame_scalar, decode_roi, decode_roi_scalar,
+use sub_gridpack_simd::{
+    active_isa_name, decode_frame, decode_frame_into, decode_frame_scalar,
+    decode_frame_scalar_into, decode_rans_with_workers_into, decode_roi, decode_roi_scalar,
     encode_grid, encode_grid_scalar, encode_series, encode_series_scalar,
 };
 use crate::inspect::inspect_container;
@@ -70,6 +70,11 @@ struct DemBenchResult {
     decode_scalar_mb_s: f64,
     decode_parallel_ms: f64,
     decode_parallel_mb_s: f64,
+    decode_into_scalar_ms: f64,
+    decode_into_scalar_mb_s: f64,
+    decode_into_parallel_ms: f64,
+    decode_into_parallel_mb_s: f64,
+    decode_into_bit_exact: bool,
     roi_size: Option<(u32, u32)>,
     roi_scalar_ms: Option<f64>,
     roi_parallel_ms: Option<f64>,
@@ -93,6 +98,11 @@ struct SeriesBenchResult {
     encode_parallel_ms: f64,
     decode_last_scalar_ms: f64,
     decode_last_parallel_ms: f64,
+    decode_last_into_scalar_ms: f64,
+    decode_into_scalar_mb_s: f64,
+    decode_last_into_parallel_ms: f64,
+    decode_into_parallel_mb_s: f64,
+    decode_into_bit_exact: bool,
     parallel_scalar_bit_exact: bool,
     max_abs_err: f32,
 }
@@ -106,7 +116,7 @@ struct RecoilBenchResult {
 }
 
 pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
-    println!("isa_dispatch: {}", active_isa_dispatch());
+    println!("isa_dispatch: {}", active_isa_name());
     let warmup = if opts.quick { QUICK_WARMUP } else { FULL_WARMUP };
     let rounds = if opts.quick { QUICK_ROUNDS } else { FULL_ROUNDS };
 
@@ -161,7 +171,7 @@ pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
     )?;
     print_dem_result(&dem2_t256, opts.error_bound);
 
-    let series = bench_flood_series(fw, fh, fcount, opts)?;
+    let series = bench_flood_series(fw, fh, fcount, opts, warmup, rounds)?;
     print_series_result(&series, opts.error_bound);
 
     // Full-frame 1024x1024 symbol stream (1_048_576 symbols) matches Recoil paper's
@@ -261,6 +271,38 @@ fn bench_dem(
     });
     let decode_parallel_mb_s = mb_per_s(raw_bytes, decode_parallel_ms);
 
+    let mut hot_scalar_buf = vec![0.0f32; values.len()];
+    let meta_s = decode_frame_scalar_into(&sgp, 0, DecodeLevel::L3Full, &mut hot_scalar_buf)
+        .map_err(|e| format!("{label} scalar decode_into failed: {e}"))?;
+    let mut hot_parallel_buf = vec![0.0f32; values.len()];
+    let meta_p = decode_frame_into(&sgp, 0, DecodeLevel::L3Full, &mut hot_parallel_buf)
+        .map_err(|e| format!("{label} parallel decode_into failed: {e}"))?;
+    let decode_into_bit_exact = meta_s.width == decoded_scalar.width
+        && meta_s.height == decoded_scalar.height
+        && meta_p.width == decoded_parallel.width
+        && meta_p.height == decoded_parallel.height
+        && slices_bit_exact(&decoded_scalar.values, &hot_scalar_buf)
+        && slices_bit_exact(&decoded_scalar.values, &hot_parallel_buf);
+    if !decode_into_bit_exact {
+        return Err(format!(
+            "{label}: decode_frame_into output is not bit-identical to fresh-alloc decode"
+        ));
+    }
+
+    let decode_into_scalar_ms = median_ms(warmup, rounds, || {
+        let m = decode_frame_scalar_into(&sgp, 0, DecodeLevel::L3Full, &mut hot_scalar_buf)
+            .expect("decode_frame_scalar_into");
+        black_box((m.width, hot_scalar_buf[0]));
+    });
+    let decode_into_scalar_mb_s = mb_per_s(raw_bytes, decode_into_scalar_ms);
+
+    let decode_into_parallel_ms = median_ms(warmup, rounds, || {
+        let m = decode_frame_into(&sgp, 0, DecodeLevel::L3Full, &mut hot_parallel_buf)
+            .expect("decode_frame_into");
+        black_box((m.width, hot_parallel_buf[0]));
+    });
+    let decode_into_parallel_mb_s = mb_per_s(raw_bytes, decode_into_parallel_ms);
+
     let mut roi_scalar_ms = None;
     let mut roi_parallel_ms = None;
     let mut roi_speedup = None;
@@ -339,6 +381,11 @@ fn bench_dem(
         decode_scalar_mb_s,
         decode_parallel_ms,
         decode_parallel_mb_s,
+        decode_into_scalar_ms,
+        decode_into_scalar_mb_s,
+        decode_into_parallel_ms,
+        decode_into_parallel_mb_s,
+        decode_into_bit_exact,
         roi_size: roi_dims,
         roi_scalar_ms,
         roi_parallel_ms,
@@ -356,10 +403,14 @@ fn bench_flood_series(
     height: u32,
     frames: u32,
     opts: MeasureOptions,
+    warmup: usize,
+    rounds: usize,
 ) -> Result<SeriesBenchResult, String> {
     let series = generate_synthetic_flood_series(width, height, frames);
     let refs: Vec<&[f32]> = series.iter().map(|v| v.as_slice()).collect();
-    let raw_bytes = (width as usize) * (height as usize) * (frames as usize) * 4;
+    let frame_cells = (width as usize) * (height as usize);
+    let frame_raw_bytes = frame_cells * 4;
+    let raw_bytes = frame_raw_bytes * (frames as usize);
     let spec = GridSpec {
         width,
         height,
@@ -393,6 +444,9 @@ fn bench_flood_series(
     let mut decode_last_scalar_ms = 0.0f64;
     let mut decode_last_parallel_ms = 0.0f64;
     let parallel_scalar_bit_exact = true;
+    let decode_into_bit_exact = true;
+    let mut hot_scalar_buf = vec![0.0f32; frame_cells];
+    let mut hot_parallel_buf = vec![0.0f32; frame_cells];
     for (idx, frame) in series.iter().enumerate() {
         let t0 = Instant::now();
         let dec_s = decode_frame_scalar(&sgp, idx as u32, DecodeLevel::L3Full)
@@ -410,6 +464,24 @@ fn bench_flood_series(
             ));
         }
 
+        let meta_s =
+            decode_frame_scalar_into(&sgp, idx as u32, DecodeLevel::L3Full, &mut hot_scalar_buf)
+                .map_err(|e| format!("flood frame {idx} scalar decode_into failed: {e}"))?;
+        let meta_p =
+            decode_frame_into(&sgp, idx as u32, DecodeLevel::L3Full, &mut hot_parallel_buf)
+                .map_err(|e| format!("flood frame {idx} parallel decode_into failed: {e}"))?;
+        if meta_s.width != dec_s.width
+            || meta_s.height != dec_s.height
+            || meta_p.width != dec_p.width
+            || meta_p.height != dec_p.height
+            || !slices_bit_exact(&dec_s.values, &hot_scalar_buf)
+            || !slices_bit_exact(&dec_s.values, &hot_parallel_buf)
+        {
+            return Err(format!(
+                "flood frame {idx}: decode_frame_into not bit-identical to fresh-alloc decode"
+            ));
+        }
+
         if idx + 1 == series.len() {
             decode_last_scalar_ms = s_ms;
             decode_last_parallel_ms = p_ms;
@@ -419,6 +491,22 @@ fn bench_flood_series(
             max_abs_err = err;
         }
     }
+
+    let last_idx = frames - 1;
+    let decode_last_into_scalar_ms = median_ms(warmup, rounds, || {
+        let m =
+            decode_frame_scalar_into(&sgp, last_idx, DecodeLevel::L3Full, &mut hot_scalar_buf)
+                .expect("flood decode_frame_scalar_into");
+        black_box((m.width, hot_scalar_buf[0]));
+    });
+    let decode_into_scalar_mb_s = mb_per_s(frame_raw_bytes, decode_last_into_scalar_ms);
+
+    let decode_last_into_parallel_ms = median_ms(warmup, rounds, || {
+        let m = decode_frame_into(&sgp, last_idx, DecodeLevel::L3Full, &mut hot_parallel_buf)
+            .expect("flood decode_frame_into");
+        black_box((m.width, hot_parallel_buf[0]));
+    });
+    let decode_into_parallel_mb_s = mb_per_s(frame_raw_bytes, decode_last_into_parallel_ms);
 
     let mut raw_le = Vec::with_capacity(raw_bytes);
     for frame in &series {
@@ -442,6 +530,11 @@ fn bench_flood_series(
         encode_parallel_ms,
         decode_last_scalar_ms,
         decode_last_parallel_ms,
+        decode_last_into_scalar_ms,
+        decode_into_scalar_mb_s,
+        decode_last_into_parallel_ms,
+        decode_into_parallel_mb_s,
+        decode_into_bit_exact,
         parallel_scalar_bit_exact,
         max_abs_err,
     })
@@ -476,7 +569,11 @@ fn bench_recoil_overhead(payload_bytes: usize) -> Result<RecoilBenchResult, Stri
     let enc16 = encode_rans(&payload, 16).map_err(|e| format!("recoil 16-split encode: {e:?}"))?;
     let dec16 = decode_rans_with_workers(&enc16, payload.len(), 4)
         .map_err(|e| format!("recoil 16-split decode: {e:?}"))?;
-    let workers_exact = dec16 == payload;
+    let mut rans_scratch = RansScratch::new();
+    let mut dec16_simd = Vec::new();
+    decode_rans_with_workers_into(&enc16, payload.len(), 4, &mut rans_scratch, &mut dec16_simd)
+        .map_err(|e| format!("recoil 16-split simd decode: {e:?}"))?;
+    let workers_exact = dec16 == payload && dec16_simd == payload;
 
     let overhead_pct = if enc1.is_empty() {
         0.0
@@ -522,6 +619,14 @@ fn print_dem_result(r: &DemBenchResult, eb: f32) {
     println!("decode_scalar_mb_s {:.2}", r.decode_scalar_mb_s);
     println!("decode_parallel_ms {:.3}", r.decode_parallel_ms);
     println!("decode_parallel_mb_s {:.2}", r.decode_parallel_mb_s);
+    println!("decode_into_scalar_ms {:.3}", r.decode_into_scalar_ms);
+    println!("decode_into_scalar_mb_s {:.2}", r.decode_into_scalar_mb_s);
+    println!("decode_into_parallel_ms {:.3}", r.decode_into_parallel_ms);
+    println!(
+        "decode_into_parallel_mb_s {:.2}",
+        r.decode_into_parallel_mb_s
+    );
+    println!("decode_into_bit_exact {}", r.decode_into_bit_exact);
     if let (Some((rw, rh)), Some(s_ms), Some(p_ms), Some(sp), Some(psp)) = (
         r.roi_size,
         r.roi_scalar_ms,
@@ -562,6 +667,20 @@ fn print_series_result(r: &SeriesBenchResult, eb: f32) {
         "decode_last_frame_parallel_ms {:.3}",
         r.decode_last_parallel_ms
     );
+    println!(
+        "decode_last_frame_into_scalar_ms {:.3}",
+        r.decode_last_into_scalar_ms
+    );
+    println!("decode_into_scalar_mb_s {:.2}", r.decode_into_scalar_mb_s);
+    println!(
+        "decode_last_frame_into_parallel_ms {:.3}",
+        r.decode_last_into_parallel_ms
+    );
+    println!(
+        "decode_into_parallel_mb_s {:.2}",
+        r.decode_into_parallel_mb_s
+    );
+    println!("decode_into_bit_exact {}", r.decode_into_bit_exact);
     println!("parallel_scalar_bit_exact {}", r.parallel_scalar_bit_exact);
     println!("max_abs_err_m {:.9}", r.max_abs_err);
     println!("error_bound_ok {}", r.max_abs_err <= eb);
@@ -599,6 +718,12 @@ fn check_gates(
                 dem.label
             ));
         }
+        if !dem.decode_into_bit_exact {
+            failures.push(format!(
+                "{} decode_frame_into not bit-identical to fresh-alloc decode",
+                dem.label
+            ));
+        }
     }
     if series.max_abs_err > opts.error_bound {
         failures.push(format!(
@@ -608,6 +733,9 @@ fn check_gates(
     }
     if !series.parallel_scalar_bit_exact {
         failures.push("flood_series parallel decode not bit-identical to scalar decode".into());
+    }
+    if !series.decode_into_bit_exact {
+        failures.push("flood_series decode_frame_into not bit-identical to fresh-alloc decode".into());
     }
     if !dem2.roi_bit_exact {
         failures.push("ROI decode not bit-identical to full-frame crop".into());

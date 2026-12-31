@@ -1,7 +1,7 @@
 /*
  * SubGridPack C99 API
  * Copyright (c) 2026 Sub-Net e.U. and SubGridPack contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.1
  */
 
 #ifndef SUB_GRIDPACK_H
@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_GRIDPACK_VERSION_MAJOR 0
-#define SUB_GRIDPACK_VERSION_MINOR 3
+#define SUB_GRIDPACK_VERSION_MINOR 4
 #define SUB_GRIDPACK_VERSION_PATCH 0
-#define SUB_GRIDPACK_VERSION_STRING "0.3.0"
+#define SUB_GRIDPACK_VERSION_STRING "0.4.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_GRIDPACK_OK 0
@@ -67,7 +67,7 @@ typedef struct SubGridPackGridSpec {
  * Parsed metadata from the 64-byte SGP1 container header.
  */
 typedef struct SubGridPackHeaderInfo {
-    uint8_t  version;       /**< Container format version (3). */
+    uint8_t  version;       /**< Container format version (4). */
     uint8_t  flags;         /**< Bitmask of SUB_GRIDPACK_FLAG_* bits. */
     uint8_t  error_mode;    /**< SUB_GRIDPACK_MODE_ABS, _REL, or _LOSSLESS. */
     uint8_t  tile_shift;    /**< Log2 of tile dimension (6..=8 -> 64, 128, 256). */
@@ -173,6 +173,31 @@ int32_t sub_gridpack_decode_f32(
     uint32_t frame_idx,
     uint32_t level,
     float **out_values,
+    uint32_t *out_width,
+    uint32_t *out_height
+);
+
+/**
+ * Decode frame `frame_idx` at progressive level `level` (SUB_GRIDPACK_LEVEL_L1,
+ * _L2, or _L3) into a caller-owned float32 buffer `out_buf` with capacity
+ * `out_cap` elements, avoiding per-call output allocation.
+ *
+ * `sgp` (`sgp_len` bytes), `out_buf`, `out_width`, and `out_height` must be
+ * valid non-null pointers. `out_buf` must not overlap `sgp`, and `out_width`
+ * and `out_height` must be independent non-overlapping writable pointers.
+ * `out_cap` must be at least `ceil(width / stride) * ceil(height / stride)`
+ * elements (where `stride` is `4` for L1, `2` for L2, `1` for L3). On failure
+ * (including insufficient `out_cap`, which returns SUB_GRIDPACK_ERR_ARG),
+ * `*out_width` and `*out_height` are left unmodified. Returns SUB_GRIDPACK_OK
+ * or a negative SUB_GRIDPACK_ERR_* code.
+ */
+int32_t sub_gridpack_decode_f32_into(
+    const uint8_t *sgp,
+    size_t sgp_len,
+    uint32_t frame_idx,
+    uint32_t level,
+    float *out_buf,
+    size_t out_cap,
     uint32_t *out_width,
     uint32_t *out_height
 );

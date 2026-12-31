@@ -17,3 +17,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 sub-gridpack-core = { path = "../sub-gridpack-core", features = ["parallel"] }
+sub-gridpack-simd = { path = "../sub-gridpack-simd" }

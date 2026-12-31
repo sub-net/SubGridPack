@@ -12,13 +12,11 @@
 
 use alloc::vec::Vec;
 
-use crate::bitmask::{decode_bitmask_into, encode_bitmask_with_scratch};
+use crate::bitmask::{decode_bitmask_into_with_rans, encode_bitmask_with_kernels};
+use crate::dispatch::{RansDecoder, StzKernels};
 use crate::error::GridError;
 use crate::format::read_u32_le;
-use crate::rans::{
-    decode_rans_dequant_f32_into_slice, decode_rans_into_slice, encode_rans_with_scratch,
-    RansEncScratch, RansScratch,
-};
+use crate::rans::{RansEncScratch, RansScratch};
 
 /// Quantizer center symbol in primary 8-bit stream (`sym = q + 128`, `q in -127..=126`).
 const SYM_CENTER: i32 = 128;
@@ -301,6 +299,33 @@ fn split_count_for(len: usize) -> u16 {
     }
 }
 
+/// Exact mathematical check `|target - x_hat| <= eb` in ℝ for finite `f32` values
+/// using Knuth's error-free `f64` TwoSum (`target - x_hat == s + e` with zero rounding error).
+#[inline(always)]
+fn within_exact_error_bound(target: f32, x_hat: f32, eb: f32) -> bool {
+    if !x_hat.is_finite() {
+        return false;
+    }
+    let a = f64::from(target);
+    let b = -f64::from(x_hat);
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    let abs_s = abs_f64(s);
+    let eb_f64 = f64::from(eb);
+    if abs_s < eb_f64 {
+        true
+    } else if abs_s > eb_f64 {
+        false
+    } else if s > 0.0 {
+        e <= 0.0
+    } else if s < 0.0 {
+        e >= 0.0
+    } else {
+        e == 0.0
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn build_deq_lut(step: f32) -> [f32; 256] {
@@ -308,11 +333,14 @@ fn build_deq_lut(step: f32) -> [f32; 256] {
     for (s, slot) in lut.iter_mut().enumerate() {
         *slot = ((s as i32 - SYM_CENTER) as f32) * step;
     }
+    lut[SYM_OUTLIER as usize] = f32::NAN;
+    lut[SYM_EXT_Q as usize] = f32::NAN;
     lut
 }
 
 /// Reusable accumulator for quantized residuals backed by `TileScratch` vectors.
-struct QuantAcc<'a> {
+/// Per-subblock quantization accumulator backed by `TileScratch` vectors.
+pub struct QuantAcc<'a> {
     syms: &'a mut Vec<u8>,
     ext_q: &'a mut Vec<i16>,
     outliers: &'a mut Vec<u32>,
@@ -449,11 +477,7 @@ impl<'a> QuantAcc<'a> {
                     if cand > -QUANT_RADIUS && cand < QUANT_RADIUS {
                         let delta_hat = pred_delta + (cand as f32) * step;
                         let x_hat = base + delta_hat;
-                        let err_f32 = abs_f32(target - x_hat);
-                        let err_f64 = abs_f64(f64::from(target) - f64::from(x_hat));
-                        if x_hat.is_finite()
-                            && err_f32 <= eb
-                            && err_f64 <= f64::from(eb)
+                        if within_exact_error_bound(target, x_hat, eb)
                             && (x_hat.to_bits() != finite_nd_bits || target_is_nd)
                         {
                             return Some((delta_hat, x_hat));
@@ -506,9 +530,8 @@ impl<'a> QuantAcc<'a> {
         }
     }
 
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn write_payload(
+    fn write_payload<K: StzKernels>(
         &self,
         out: &mut Vec<u8>,
         extra_flags: u8,
@@ -536,7 +559,7 @@ impl<'a> QuantAcc<'a> {
 
         if !all_zero && !self.syms.is_empty() {
             rans_tmp.clear();
-            encode_rans_with_scratch(
+            K::encode_rans_with_scratch(
                 self.syms,
                 split_count_for(self.syms.len()),
                 rans_enc,
@@ -561,8 +584,8 @@ impl<'a> QuantAcc<'a> {
                 }
                 ext_lo_enc.clear();
                 ext_hi_enc.clear();
-                encode_rans_with_scratch(ext_lo, 0, rans_enc, ext_lo_enc)?;
-                encode_rans_with_scratch(ext_hi, 0, rans_enc, ext_hi_enc)?;
+                K::encode_rans_with_scratch(ext_lo, 0, rans_enc, ext_lo_enc)?;
+                K::encode_rans_with_scratch(ext_hi, 0, rans_enc, ext_hi_enc)?;
                 if ext_lo_enc.len() + ext_hi_enc.len() + 8 < raw_bytes {
                     out.push(EXT_MODE_RANS);
                     out.extend_from_slice(&(ext_lo_enc.len() as u32).to_le_bytes());
@@ -595,9 +618,8 @@ impl<'a> QuantAcc<'a> {
 }
 
 /// Parse quantization streams into reusable scratch buffers (for `ext_q` / `outliers` tiles).
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn parse_quant_into_scratch(
+fn parse_quant_into_scratch<R: RansDecoder>(
     data: &[u8],
     cursor: &mut usize,
     flags: u8,
@@ -618,7 +640,7 @@ fn parse_quant_into_scratch(
         let sym_len = read_u32_checked(data, cursor)? as usize;
         let sym_slice = read_slice_checked(data, cursor, sym_len)?;
         let dst = ensure_u8_len(syms, expected_syms);
-        decode_rans_into_slice(sym_slice, dst, rans_dec)?;
+        R::decode_u8_into_slice(sym_slice, dst, rans_dec)?;
     }
 
     if (flags & SUB_HAS_EXT_Q) != 0 {
@@ -641,9 +663,9 @@ fn parse_quant_into_scratch(
                 let hi_len = read_u32_checked(data, cursor)? as usize;
                 let hi_slice = read_slice_checked(data, cursor, hi_len)?;
                 let lo_dst = ensure_u8_len(ext_lo, ext_count);
-                decode_rans_into_slice(lo_slice, lo_dst, rans_dec)?;
+                R::decode_u8_into_slice(lo_slice, lo_dst, rans_dec)?;
                 let hi_dst = ensure_u8_len(ext_hi, ext_count);
-                decode_rans_into_slice(hi_slice, hi_dst, rans_dec)?;
+                R::decode_u8_into_slice(hi_slice, hi_dst, rans_dec)?;
                 ext_q.reserve(ext_count);
                 for i in 0..ext_count {
                     let zz = u16::from_le_bytes([ext_lo[i], ext_hi[i]]);
@@ -684,9 +706,8 @@ fn parse_quant_into_scratch(
 /// - When `has_ext_q || has_outliers`: decodes `syms` + side-streams into scratch and performs one
 ///   tight linear pass filling `deq_buf` and sorted `outlier_patches` so 100% of I-frame and P-frame
 ///   tiles stay on the vectorized STZ path.
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn parse_deq_and_patches_into(
+fn parse_deq_and_patches_into<R: RansDecoder>(
     data: &[u8],
     cursor: &mut usize,
     flags: u8,
@@ -733,12 +754,18 @@ fn parse_deq_and_patches_into(
             return Err(GridError::CorruptTilePayload("trailing bytes in tile level"));
         }
         let dst = ensure_f32_len(deq_buf, expected_syms);
-        decode_rans_dequant_f32_into_slice(sym_slice, deq_lut, dst, rans_dec)?;
+        R::decode_dequant_f32_into_slice(sym_slice, deq_lut, dst, rans_dec)?;
+        if rans_dec.symbol_present(SYM_OUTLIER) {
+            return Err(GridError::CorruptTilePayload("outlier stream underflow"));
+        }
+        if rans_dec.symbol_present(SYM_EXT_Q) {
+            return Err(GridError::CorruptTilePayload("ext_q stream underflow"));
+        }
         return Ok(());
     }
 
     // `has_ext_q || has_outliers`: decode syms + side-streams and expand once into `deq_buf` + `outlier_patches`.
-    let _ = parse_quant_into_scratch(
+    let _ = parse_quant_into_scratch::<R>(
         data,
         cursor,
         flags,
@@ -793,7 +820,7 @@ fn canonical_pred_bits(pred: f32) -> u32 {
 }
 
 /// 4-plane XOR residual encoder backed by `TileScratch` vectors.
-struct XorAcc<'a> {
+pub struct XorAcc<'a> {
     b0: &'a mut Vec<u8>,
     b1: &'a mut Vec<u8>,
     b2: &'a mut Vec<u8>,
@@ -824,8 +851,7 @@ impl<'a> XorAcc<'a> {
         self.b3.push((xor >> 24) as u8);
     }
 
-    #[inline(always)]
-    fn write_to(
+    fn write_to<K: StzKernels>(
         &self,
         out: &mut Vec<u8>,
         rans_enc: &mut RansEncScratch,
@@ -834,7 +860,7 @@ impl<'a> XorAcc<'a> {
         let splits = split_count_for(self.b0.len());
         for plane in [&*self.b0, &*self.b1, &*self.b2, &*self.b3] {
             rans_tmp.clear();
-            encode_rans_with_scratch(plane, splits, rans_enc, rans_tmp)?;
+            K::encode_rans_with_scratch(plane, splits, rans_enc, rans_tmp)?;
             out.extend_from_slice(&(rans_tmp.len() as u32).to_le_bytes());
             out.extend_from_slice(rans_tmp);
         }
@@ -842,7 +868,8 @@ impl<'a> XorAcc<'a> {
     }
 }
 
-struct XorDecRef<'a> {
+/// 4-plane XOR residual reader backed by `TileScratch` vectors.
+pub struct XorDecRef<'a> {
     b0: &'a [u8],
     b1: &'a [u8],
     b2: &'a [u8],
@@ -860,9 +887,8 @@ impl<'a> XorDecRef<'a> {
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn parse_xor_into_scratch(
+fn parse_xor_into_scratch<R: RansDecoder>(
     data: &[u8],
     cursor: &mut usize,
     count: usize,
@@ -886,7 +912,7 @@ fn parse_xor_into_scratch(
         let len = read_u32_checked(data, cursor)? as usize;
         let slice = read_slice_checked(data, cursor, len)?;
         let dst = ensure_u8_len(plane, count);
-        decode_rans_into_slice(slice, dst, rans_dec)?;
+        R::decode_u8_into_slice(slice, dst, rans_dec)?;
     }
     if *cursor != data.len() {
         return Err(GridError::CorruptTilePayload("trailing lossless bytes"));
@@ -1114,7 +1140,7 @@ fn predict_compact_d(
 /// Used for both I-frame reconstruction and P-frame delta reconstruction.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_refine_iframe_from_coarse_deq(
+pub(crate) fn decode_refine_iframe_from_coarse_deq(
     coarse: &[f32],
     dst: &mut [f32],
     b_grid: &mut [f32],
@@ -1493,7 +1519,7 @@ fn apply_outlier_targets(
 /// exact sparse outlier targets.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_pframe_from_delta(
+pub(crate) fn reconstruct_pframe_from_delta(
     delta: &[f32],
     prev: &[f32],
     coarse_recon: &[f32],
@@ -1701,7 +1727,7 @@ fn quantize_row_pframe<const WRITE_DELTA: bool, const WRITE_RECON: bool>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn encode_refine_lossy_iframe(
+pub(crate) fn encode_refine_lossy_iframe(
     coarse: &[f32],
     tile_filled: &[f32],
     tw: usize,
@@ -2073,7 +2099,7 @@ fn encode_refine_lossy_iframe(
 /// Compact unit-stride P-frame refinement encoder using SIMD row prediction and quantization.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn encode_refine_lossy_pframe_compact(
+pub(crate) fn encode_refine_lossy_pframe_compact(
     coarse_delta: &[f32],
     coarse_recon: &[f32],
     tile_filled: &[f32],
@@ -2644,10 +2670,9 @@ fn coarse_l1_eb(eb: f32) -> f32 {
 }
 
 /// Encode one lossy tile (`tw x th`, already staged in `scratch.tile_buf[..tw*th]`)
-/// into L1, L2, L3 byte payloads using reusable `TileScratch`.
-#[inline(always)]
+/// into L1, L2, L3 byte payloads using reusable `TileScratch` and pluggable `StzKernels`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_tile_lossy_with_scratch(
+pub(crate) fn encode_tile_lossy_with_kernels<K: StzKernels>(
     prev_state: Option<&TileReconState>,
     has_mask: bool,
     tw: usize,
@@ -2713,7 +2738,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
             finite_nd_bits,
         );
         if is_iframe {
-            encode_l1_hierarchy_lossy_iframe(
+            encode_l1_hierarchy_lossy_iframe::<K>(
                 tile_filled,
                 tw,
                 l1_w,
@@ -2729,7 +2754,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
             );
         } else {
             let l1_coarse_delta = ensure_f32_len(&mut scratch.l1_coarse_delta, l1_len);
-            encode_l1_hierarchy_lossy_pframe(
+            encode_l1_hierarchy_lossy_pframe::<K>(
                 tile_filled,
                 prev_l1_coarse.unwrap(),
                 tw,
@@ -2759,7 +2784,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
         if has_mask {
             l1_extra_flags |= SUB_HAS_NODATA;
             scratch.rans_tmp.clear();
-            encode_bitmask_with_scratch(
+            encode_bitmask_with_kernels::<K>(
                 &scratch.mask_buf,
                 l3_len,
                 &mut scratch.rans_enc,
@@ -2770,7 +2795,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 .extend_from_slice(&(scratch.rans_tmp.len() as u32).to_le_bytes());
             scratch.l1_prefix.extend_from_slice(&scratch.rans_tmp);
         }
-        q_l1.write_payload(
+        q_l1.write_payload::<K>(
             &mut l1_out,
             l1_extra_flags,
             &scratch.l1_prefix,
@@ -2862,7 +2887,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
         }
 
         if l1_sym_count > 0 || l2_count > 0 {
-            q_l1_ref.write_payload(
+            q_l1_ref.write_payload::<K>(
                 &mut l2_out,
                 0,
                 &[],
@@ -2885,7 +2910,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 if is_iframe {
                     let b_grid = ensure_f32_len(&mut scratch.pass_b_buf, (l2_w / 2) * l1_h);
                     let c_grid = ensure_f32_len(&mut scratch.pass_c_buf, l1_w * (l2_h / 2));
-                    encode_refine_lossy_iframe(
+                    K::encode_refine_lossy_iframe(
                         &scratch.l1_fine_recon[..l1_len],
                         tile_filled,
                         tw,
@@ -2905,7 +2930,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                     let l2_delta = ensure_f32_len(&mut scratch.l2_delta, l2_len);
                     let b_grid = ensure_f32_len(&mut scratch.pass_b_buf, (l2_w / 2) * l1_h);
                     let c_grid = ensure_f32_len(&mut scratch.pass_c_buf, l1_w * (l2_h / 2));
-                    encode_refine_lossy_pframe_compact(
+                    K::encode_refine_lossy_pframe_compact(
                         &scratch.l1_fine_delta[..l1_len],
                         &scratch.l1_fine_recon[..l1_len],
                         tile_filled,
@@ -2927,7 +2952,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                         &mut q_l2,
                     );
                 }
-                q_l2.write_payload(
+                q_l2.write_payload::<K>(
                     &mut l2_out,
                     0,
                     &[],
@@ -2977,7 +3002,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 };
                 let b_grid = ensure_f32_len(&mut scratch.pass_b_buf, (tw / 2) * l2_h);
                 let c_grid = ensure_f32_len(&mut scratch.pass_c_buf, l2_w * (th / 2));
-                encode_refine_lossy_iframe(
+                K::encode_refine_lossy_iframe(
                     &scratch.l2_recon[..l2_len],
                     tile_filled,
                     tw,
@@ -3001,7 +3026,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                 };
                 let b_grid = ensure_f32_len(&mut scratch.pass_b_buf, (tw / 2) * l2_h);
                 let c_grid = ensure_f32_len(&mut scratch.pass_c_buf, l2_w * (th / 2));
-                encode_refine_lossy_pframe_compact(
+                K::encode_refine_lossy_pframe_compact(
                     &scratch.l2_delta[..l2_len],
                     &scratch.l2_recon[..l2_len],
                     tile_filled,
@@ -3023,7 +3048,7 @@ pub(crate) fn encode_tile_lossy_with_scratch(
                     &mut q_l3,
                 );
             }
-            q_l3.write_payload(
+            q_l3.write_payload::<K>(
                 &mut l3_out,
                 0,
                 &[],
@@ -3059,9 +3084,8 @@ pub(crate) fn encode_tile_lossy_with_scratch(
     ))
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn encode_l1_hierarchy_lossy_iframe(
+fn encode_l1_hierarchy_lossy_iframe<K: StzKernels>(
     tile_filled: &[f32],
     tw: usize,
     l1_w: usize,
@@ -3132,7 +3156,7 @@ fn encode_l1_hierarchy_lossy_iframe(
         }
     }
 
-    encode_refine_lossy_iframe(
+    K::encode_refine_lossy_iframe(
         &a_recon[..b_w * b_h],
         tile_filled,
         tw,
@@ -3148,7 +3172,7 @@ fn encode_l1_hierarchy_lossy_iframe(
         q_l1,
     );
 
-    encode_refine_lossy_iframe(
+    K::encode_refine_lossy_iframe(
         &b_recon[..m_w * m_h],
         tile_filled,
         tw,
@@ -3165,9 +3189,8 @@ fn encode_l1_hierarchy_lossy_iframe(
     );
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn encode_l1_hierarchy_lossy_pframe(
+fn encode_l1_hierarchy_lossy_pframe<K: StzKernels>(
     tile_filled: &[f32],
     prev_l1_coarse: &[f32],
     tw: usize,
@@ -3257,7 +3280,7 @@ fn encode_l1_hierarchy_lossy_pframe(
         }
     }
 
-    encode_refine_lossy_pframe_compact(
+    K::encode_refine_lossy_pframe_compact(
         &a_delta[..b_w * b_h],
         &a_recon[..b_w * b_h],
         tile_filled,
@@ -3279,7 +3302,7 @@ fn encode_l1_hierarchy_lossy_pframe(
         q_l1,
     );
 
-    encode_refine_lossy_pframe_compact(
+    K::encode_refine_lossy_pframe_compact(
         &b_delta[..m_w * m_h],
         &b_recon[..m_w * m_h],
         tile_filled,
@@ -3302,13 +3325,13 @@ fn encode_l1_hierarchy_lossy_pframe(
     );
 }
 
-/// Decode one lossy tile up to `target_level` (`1`, `2`, or `3`) directly into `scratch`.
+/// Decode one lossy tile up to `target_level` (`1`, `2`, or `3`) directly into `scratch`
+/// using pluggable `StzKernels` leaf functions.
 ///
 /// Returns `Ok(has_mask)`; when `true`, the decoded bitmask resides in `scratch.mask_buf`.
 /// Decoded grid values reside in `scratch.decoded_values(target_level, tile_lw * tile_lh)`.
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_tile_lossy_into(
+pub(crate) fn decode_tile_lossy_with_kernels<K: StzKernels>(
     l1_slice: &[u8],
     l2_slice: &[u8],
     l3_slice: &[u8],
@@ -3366,7 +3389,12 @@ pub(crate) fn decode_tile_lossy_into(
     let has_mask = if (l1_flags & SUB_HAS_NODATA) != 0 {
         let mask_len = read_u32_checked(l1_slice, &mut cursor)? as usize;
         let mask_slice = read_slice_checked(l1_slice, &mut cursor, mask_len)?;
-        decode_bitmask_into(mask_slice, l3_len, &mut scratch.rans_dec, &mut scratch.mask_buf)?;
+        decode_bitmask_into_with_rans::<K>(
+            mask_slice,
+            l3_len,
+            &mut scratch.rans_dec,
+            &mut scratch.mask_buf,
+        )?;
         true
     } else {
         false
@@ -3379,7 +3407,7 @@ pub(crate) fn decode_tile_lossy_into(
     scratch.ensure_deq_luts(eb);
 
     let l1_sym_count = l1_len - 1;
-    parse_deq_and_patches_into(
+    parse_deq_and_patches_into::<K>(
         l1_slice,
         &mut cursor,
         l1_flags,
@@ -3398,7 +3426,7 @@ pub(crate) fn decode_tile_lossy_into(
     )?;
 
     if !has_prev {
-        decode_l1_hierarchy_iframe_deq(
+        decode_l1_hierarchy_iframe_deq::<K>(
             anchor,
             l1_w,
             l1_h,
@@ -3410,7 +3438,7 @@ pub(crate) fn decode_tile_lossy_into(
             ensure_f32_len(&mut scratch.pass_b_buf, (l1_w / 2) * l1_h.div_ceil(2)),
         );
     } else {
-        decode_l1_hierarchy_pframe_deq(
+        decode_l1_hierarchy_pframe_deq::<K>(
             anchor,
             &scratch.prev_l1_coarse[..l1_len],
             l1_w,
@@ -3449,7 +3477,7 @@ pub(crate) fn decode_tile_lossy_into(
         let mut c2 = 0usize;
         let ref_flags = read_u8_checked(l2_slice, &mut c2)?;
 
-        parse_deq_and_patches_into(
+        parse_deq_and_patches_into::<K>(
             l2_slice,
             &mut c2,
             ref_flags,
@@ -3493,7 +3521,7 @@ pub(crate) fn decode_tile_lossy_into(
 
         if l2_count > 0 {
             let l2_flags = read_u8_checked(l2_slice, &mut c2)?;
-            parse_deq_and_patches_into(
+            parse_deq_and_patches_into::<K>(
                 l2_slice,
                 &mut c2,
                 l2_flags,
@@ -3535,7 +3563,7 @@ pub(crate) fn decode_tile_lossy_into(
                     scratch.outlier_patches.as_slice(),
                 )
             };
-            decode_refine_iframe_from_coarse_deq(
+            K::decode_refine_iframe_from_coarse_deq(
                 coarse_src,
                 refine_dst,
                 ensure_f32_len(&mut scratch.pass_b_buf, (l2_w / 2) * l1_h),
@@ -3546,7 +3574,7 @@ pub(crate) fn decode_tile_lossy_into(
                 0,
             );
             if has_prev {
-                reconstruct_pframe_from_delta(
+                K::reconstruct_pframe_from_delta(
                     &scratch.l2_delta[..l2_len],
                     &scratch.prev_recon[..prev_len],
                     &scratch.l1_fine_recon[..l1_len],
@@ -3586,7 +3614,7 @@ pub(crate) fn decode_tile_lossy_into(
     } else {
         let mut c3 = 0usize;
         let l3_flags = read_u8_checked(l3_slice, &mut c3)?;
-        parse_deq_and_patches_into(
+        parse_deq_and_patches_into::<K>(
             l3_slice,
             &mut c3,
             l3_flags,
@@ -3628,7 +3656,7 @@ pub(crate) fn decode_tile_lossy_into(
                 scratch.outlier_patches.as_slice(),
             )
         };
-        decode_refine_iframe_from_coarse_deq(
+        K::decode_refine_iframe_from_coarse_deq(
             coarse_src,
             refine_dst,
             ensure_f32_len(&mut scratch.pass_b_buf, (tw / 2) * l2_h),
@@ -3639,7 +3667,7 @@ pub(crate) fn decode_tile_lossy_into(
             0,
         );
         if has_prev {
-            reconstruct_pframe_from_delta(
+            K::reconstruct_pframe_from_delta(
                 &scratch.l3_delta[..l3_len],
                 &scratch.prev_recon[..prev_len],
                 &scratch.l2_recon[..l2_len],
@@ -3656,9 +3684,8 @@ pub(crate) fn decode_tile_lossy_into(
     Ok(has_mask)
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_l1_hierarchy_iframe_deq(
+fn decode_l1_hierarchy_iframe_deq<K: StzKernels>(
     anchor: f32,
     l1_w: usize,
     l1_h: usize,
@@ -3719,7 +3746,7 @@ fn decode_l1_hierarchy_iframe_deq(
     let b_count = m_w * m_h - b_w * b_h;
     let b_end = off + b_count;
     let p_b_end = p + patches[p..].partition_point(|&(raw_idx, _)| (raw_idx as usize) < b_end);
-    decode_refine_iframe_from_coarse_deq(
+    K::decode_refine_iframe_from_coarse_deq(
         &a_recon[..b_w * b_h],
         &mut b_recon[..m_w * m_h],
         &mut pass_b_buf[..(m_w / 2) * b_h],
@@ -3730,7 +3757,7 @@ fn decode_l1_hierarchy_iframe_deq(
         off,
     );
 
-    decode_refine_iframe_from_coarse_deq(
+    K::decode_refine_iframe_from_coarse_deq(
         &b_recon[..m_w * m_h],
         &mut l1_recon[..l1_w * l1_h],
         &mut pass_b_buf[..(l1_w / 2) * m_h],
@@ -3742,9 +3769,8 @@ fn decode_l1_hierarchy_iframe_deq(
     );
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_l1_hierarchy_pframe_deq(
+fn decode_l1_hierarchy_pframe_deq<K: StzKernels>(
     anchor: f32,
     prev_l1_coarse: &[f32],
     l1_w: usize,
@@ -3825,7 +3851,7 @@ fn decode_l1_hierarchy_pframe_deq(
         l1_w,
         2,
     );
-    decode_refine_iframe_from_coarse_deq(
+    K::decode_refine_iframe_from_coarse_deq(
         &a_delta[..b_w * b_h],
         &mut b_delta[..m_w * m_h],
         &mut pass_b_buf[..(m_w / 2) * b_h],
@@ -3846,7 +3872,7 @@ fn decode_l1_hierarchy_pframe_deq(
         l1_w,
         1,
     );
-    decode_refine_iframe_from_coarse_deq(
+    K::decode_refine_iframe_from_coarse_deq(
         &b_delta[..m_w * m_h],
         &mut l1_delta[..l1_w * l1_h],
         &mut pass_b_buf[..(l1_w / 2) * m_h],
@@ -3880,9 +3906,9 @@ fn decode_l1_hierarchy_pframe_deq(
 // Lossless tile encoder & progressive decoder (bit-exact IEEE-754 f32)
 // ---------------------------------------------------------------------------
 
-/// Encode one lossless tile (`tw x th`, staged in `scratch.tile_buf[..tw*th]`).
-#[inline(always)]
-pub(crate) fn encode_tile_lossless_with_scratch(
+/// Encode one lossless tile (`tw x th`, staged in `scratch.tile_buf[..tw*th]`)
+/// using pluggable `StzKernels` leaf functions.
+pub(crate) fn encode_tile_lossless_with_kernels<K: StzKernels>(
     prev_state: Option<&TileReconState>,
     has_mask: bool,
     tw: usize,
@@ -3961,7 +3987,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
         l1_out.extend_from_slice(&anchor.to_bits().to_le_bytes());
         if has_mask {
             scratch.rans_tmp.clear();
-            encode_bitmask_with_scratch(
+            encode_bitmask_with_kernels::<K>(
                 &scratch.mask_buf,
                 l3_len,
                 &mut scratch.rans_enc,
@@ -3971,7 +3997,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
             l1_out.extend_from_slice(&scratch.rans_tmp);
         }
         if l1_len > 1 {
-            xor_l1.write_to(&mut l1_out, &mut scratch.rans_enc, &mut scratch.rans_tmp)?;
+            xor_l1.write_to::<K>(&mut l1_out, &mut scratch.rans_enc, &mut scratch.rans_tmp)?;
         }
     }
 
@@ -3994,7 +4020,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
                 &mut scratch.xor_b3,
                 l2_count,
             );
-            encode_refine_lossless(
+            K::encode_refine_lossless(
                 l2_delta,
                 l2_w,
                 l2_h,
@@ -4004,7 +4030,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
                 2,
                 &mut xor_l2,
             );
-            xor_l2.write_to(&mut l2_out, &mut scratch.rans_enc, &mut scratch.rans_tmp)?;
+            xor_l2.write_to::<K>(&mut l2_out, &mut scratch.rans_enc, &mut scratch.rans_tmp)?;
         }
     }
 
@@ -4026,7 +4052,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
             &mut scratch.xor_b3,
             l3_count,
         );
-        encode_refine_lossless(
+        K::encode_refine_lossless(
             l3_delta,
             tw,
             th,
@@ -4036,7 +4062,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
             1,
             &mut xor_l3,
         );
-        xor_l3.write_to(&mut l3_out, &mut scratch.rans_enc, &mut scratch.rans_tmp)?;
+        xor_l3.write_to::<K>(&mut l3_out, &mut scratch.rans_enc, &mut scratch.rans_tmp)?;
     }
 
     let recon_opt = if need_recon_state {
@@ -4060,7 +4086,7 @@ pub(crate) fn encode_tile_lossless_with_scratch(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn encode_refine_lossless(
+pub(crate) fn encode_refine_lossless(
     delta: &mut [f32],
     w: usize,
     h: usize,
@@ -4120,10 +4146,10 @@ fn encode_refine_lossless(
     }
 }
 
-/// Decode one lossless tile up to `target_level` (`1`, `2`, or `3`) directly into `scratch`.
-#[inline(always)]
+/// Decode one lossless tile up to `target_level` (`1`, `2`, or `3`) directly into `scratch`
+/// using pluggable `StzKernels` leaf functions.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_tile_lossless_into(
+pub(crate) fn decode_tile_lossless_with_kernels<K: StzKernels>(
     l1_slice: &[u8],
     l2_slice: &[u8],
     l3_slice: &[u8],
@@ -4162,14 +4188,19 @@ pub(crate) fn decode_tile_lossless_into(
     let has_mask = if (l1_flags & SUB_HAS_NODATA) != 0 {
         let mask_len = read_u32_checked(l1_slice, &mut cursor)? as usize;
         let mask_slice = read_slice_checked(l1_slice, &mut cursor, mask_len)?;
-        decode_bitmask_into(mask_slice, l3_len, &mut scratch.rans_dec, &mut scratch.mask_buf)?;
+        decode_bitmask_into_with_rans::<K>(
+            mask_slice,
+            l3_len,
+            &mut scratch.rans_dec,
+            &mut scratch.mask_buf,
+        )?;
         true
     } else {
         false
     };
 
     let l1_count = l1_len - 1;
-    parse_xor_into_scratch(
+    parse_xor_into_scratch::<K>(
         l1_slice,
         &mut cursor,
         l1_count,
@@ -4254,7 +4285,7 @@ pub(crate) fn decode_tile_lossless_into(
         }
     } else {
         let mut c2 = 0usize;
-        parse_xor_into_scratch(
+        parse_xor_into_scratch::<K>(
             l2_slice,
             &mut c2,
             l2_count,
@@ -4277,7 +4308,7 @@ pub(crate) fn decode_tile_lossless_into(
             idx: 0,
         };
         let l2_in_prev_stride = if target_level == 2 { 1usize } else { 2usize };
-        decode_refine_lossless(
+        K::decode_refine_lossless(
             &mut scratch.l2_delta[..l2_len],
             &mut scratch.l2_recon[..l2_len],
             l2_w,
@@ -4313,7 +4344,7 @@ pub(crate) fn decode_tile_lossless_into(
         }
     } else {
         let mut c3 = 0usize;
-        parse_xor_into_scratch(
+        parse_xor_into_scratch::<K>(
             l3_slice,
             &mut c3,
             l3_count,
@@ -4335,7 +4366,7 @@ pub(crate) fn decode_tile_lossless_into(
             b3: &scratch.xor_b3,
             idx: 0,
         };
-        decode_refine_lossless(
+        K::decode_refine_lossless(
             &mut scratch.l3_delta[..l3_len],
             &mut scratch.l3_recon[..l3_len],
             tw,
@@ -4352,7 +4383,7 @@ pub(crate) fn decode_tile_lossless_into(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_refine_lossless(
+pub(crate) fn decode_refine_lossless(
     delta: &mut [f32],
     recon: &mut [f32],
     w: usize,

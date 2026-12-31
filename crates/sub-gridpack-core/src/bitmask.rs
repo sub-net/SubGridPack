@@ -7,15 +7,17 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::dispatch::{PortableStzKernels, RansDecoder, ScalarRansDecoder, StzKernels};
 use crate::rans::{
-    decode_rans_into, encode_rans_with_scratch, read_u32_varint, write_u32_varint, RansEncScratch,
-    RansError, RansScratch, MAX_DECODE_LEN,
+    decode_rans_into, read_u32_varint, write_u32_varint, RansEncScratch, RansError, RansScratch,
+    MAX_DECODE_LEN,
 };
 
 const MODE_ALL_ZERO: u8 = 0x00;
 const MODE_ALL_ONE: u8 = 0x01;
 const MODE_RLE_RANS: u8 = 0x02;
 const MODE_PACKED_RANS: u8 = 0x03;
+const BITMASK_SLICE_DECODE_CAP: usize = 1 << 20;
 
 /// Extract a packed LSB-first validity bitmask from `values` into `out`,
 /// reusing `out`'s existing capacity.
@@ -209,6 +211,15 @@ pub fn encode_bitmask_with_scratch(
     scratch: &mut RansEncScratch,
     out: &mut Vec<u8>,
 ) -> Result<(), RansError> {
+    encode_bitmask_with_kernels::<PortableStzKernels>(mask_bytes, num_cells, scratch, out)
+}
+
+pub(crate) fn encode_bitmask_with_kernels<K: StzKernels>(
+    mask_bytes: &[u8],
+    num_cells: usize,
+    scratch: &mut RansEncScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), RansError> {
     out.clear();
     if num_cells > MAX_DECODE_LEN {
         return Err(RansError::LengthMismatch);
@@ -292,7 +303,7 @@ pub fn encode_bitmask_with_scratch(
 
     let rle_splits: u16 = if rle_stream.len() >= 16_384 { 16 } else { 1 };
     let mut rans_buf = Vec::new();
-    encode_rans_with_scratch(&rle_stream, rle_splits, scratch, &mut rans_buf)?;
+    K::encode_rans_with_scratch(&rle_stream, rle_splits, scratch, &mut rans_buf)?;
     out.reserve(2 + 5 + rans_buf.len());
     out.push(MODE_RLE_RANS);
     out.push(initial_bit);
@@ -309,7 +320,7 @@ pub fn encode_bitmask_with_scratch(
             }
         }
         let packed_splits: u16 = if clean.len() >= 16_384 { 16 } else { 1 };
-        encode_rans_with_scratch(&clean, packed_splits, scratch, &mut rans_buf)?;
+        K::encode_rans_with_scratch(&clean, packed_splits, scratch, &mut rans_buf)?;
         if 1 + rans_buf.len() < out.len() {
             out.clear();
             out.reserve(1 + rans_buf.len());
@@ -336,6 +347,15 @@ pub fn encode_bitmask(mask_bytes: &[u8], num_cells: usize) -> Result<Vec<u8>, Ra
 ///
 /// Constant all-0 / all-1 masks avoid rANS decoding completely.
 pub fn decode_bitmask_into(
+    encoded: &[u8],
+    num_cells: usize,
+    scratch: &mut RansScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), RansError> {
+    decode_bitmask_into_with_rans::<ScalarRansDecoder>(encoded, num_cells, scratch, out)
+}
+
+pub(crate) fn decode_bitmask_into_with_rans<R: RansDecoder>(
     encoded: &[u8],
     num_cells: usize,
     scratch: &mut RansScratch,
@@ -404,7 +424,12 @@ pub fn decode_bitmask_into(
                 return Err(RansError::CorruptStream);
             }
             let mut rle_bytes = Vec::new();
-            decode_rans_into(&encoded[pos..], rle_len, scratch, &mut rle_bytes)?;
+            if rle_len <= BITMASK_SLICE_DECODE_CAP {
+                rle_bytes.resize(rle_len, 0);
+                R::decode_u8_into_slice(&encoded[pos..], &mut rle_bytes, scratch)?;
+            } else {
+                decode_rans_into(&encoded[pos..], rle_len, scratch, &mut rle_bytes)?;
+            }
 
             if out.len() >= expected_bytes {
                 out.truncate(expected_bytes);
@@ -443,7 +468,16 @@ pub fn decode_bitmask_into(
             Ok(())
         }
         MODE_PACKED_RANS => {
-            decode_rans_into(&encoded[1..], expected_bytes, scratch, out)?;
+            if expected_bytes <= BITMASK_SLICE_DECODE_CAP {
+                if out.len() < expected_bytes {
+                    out.resize(expected_bytes, 0);
+                } else {
+                    out.truncate(expected_bytes);
+                }
+                R::decode_u8_into_slice(&encoded[1..], out, scratch)?;
+            } else {
+                decode_rans_into(&encoded[1..], expected_bytes, scratch, out)?;
+            }
             if rem_bits != 0 {
                 if let Some(&last) = out.last() {
                     if (last & !last_mask) != 0 {

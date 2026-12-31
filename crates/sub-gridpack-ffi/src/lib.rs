@@ -8,17 +8,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-#[cfg(target_arch = "x86_64")]
-use sub_gridpack_core::dispatch::{
-    decode_tile_lossless_inline, decode_tile_lossy_inline, encode_tile_lossless_inline,
-    encode_tile_lossy_inline, EncodedTileLevels, TileOps, TileReconState, TileScratch,
-};
-use sub_gridpack_core::dispatch::{
-    decode_frame_with_ops, decode_roi_with_ops, encode_grid_with_ops, PortableTileOps,
-};
-use sub_gridpack_core::{
-    read_header, DecodeLevel, DecodedGrid, ErrorBound, GridError, GridSpec, Roi, SgpHeader,
-};
+use sub_gridpack_core::{read_header, DecodeLevel, ErrorBound, GridSpec, Roi, SgpHeader};
+use sub_gridpack_simd::{decode_frame, decode_frame_into, decode_roi, encode_grid};
 
 pub const SUB_GRIDPACK_OK: i32 = 0;
 pub const SUB_GRIDPACK_ERR_NULL: i32 = -1;
@@ -39,326 +30,9 @@ const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 const EMPTY_CSTR: &[u8] = b"\0";
 const PANIC_CSTR: &[u8] = b"internal panic\0";
 
-#[inline]
-fn has_avx2_fma_bmi2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-            && std::arch::is_x86_feature_detected!("bmi1")
-            && std::arch::is_x86_feature_detected!("bmi2")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-struct Avx2TileOps;
-
-#[cfg(target_arch = "x86_64")]
-impl Avx2TileOps {
-    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn encode_tile_lossy_avx2(
-        prev_state: Option<&TileReconState>,
-        has_mask: bool,
-        tw: usize,
-        th: usize,
-        eb: f32,
-        write_effective_eb: bool,
-        need_recon_state: bool,
-        scratch: &mut TileScratch,
-    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
-        encode_tile_lossy_inline(
-            prev_state,
-            has_mask,
-            tw,
-            th,
-            eb,
-            write_effective_eb,
-            need_recon_state,
-            scratch,
-        )
-    }
-
-    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
-    #[inline(never)]
-    unsafe fn encode_tile_lossless_avx2(
-        prev_state: Option<&TileReconState>,
-        has_mask: bool,
-        tw: usize,
-        th: usize,
-        need_recon_state: bool,
-        scratch: &mut TileScratch,
-    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
-        encode_tile_lossless_inline(
-            prev_state,
-            has_mask,
-            tw,
-            th,
-            need_recon_state,
-            scratch,
-        )
-    }
-
-    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn decode_tile_lossy_avx2(
-        l1_slice: &[u8],
-        l2_slice: &[u8],
-        l3_slice: &[u8],
-        has_prev: bool,
-        tw: usize,
-        th: usize,
-        header_eb: f32,
-        expect_effective_eb: bool,
-        target_level: u8,
-        scratch: &mut TileScratch,
-    ) -> Result<bool, GridError> {
-        decode_tile_lossy_inline(
-            l1_slice,
-            l2_slice,
-            l3_slice,
-            has_prev,
-            tw,
-            th,
-            header_eb,
-            expect_effective_eb,
-            target_level,
-            scratch,
-        )
-    }
-
-    #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn decode_tile_lossless_avx2(
-        l1_slice: &[u8],
-        l2_slice: &[u8],
-        l3_slice: &[u8],
-        has_prev: bool,
-        tw: usize,
-        th: usize,
-        target_level: u8,
-        scratch: &mut TileScratch,
-    ) -> Result<bool, GridError> {
-        decode_tile_lossless_inline(
-            l1_slice,
-            l2_slice,
-            l3_slice,
-            has_prev,
-            tw,
-            th,
-            target_level,
-            scratch,
-        )
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl TileOps for Avx2TileOps {
-    #[inline]
-    fn encode_tile_lossy(
-        prev_state: Option<&TileReconState>,
-        has_mask: bool,
-        tw: usize,
-        th: usize,
-        eb: f32,
-        write_effective_eb: bool,
-        need_recon_state: bool,
-        scratch: &mut TileScratch,
-    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
-        if has_avx2_fma_bmi2() {
-            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
-            // `avx2`, `fma`, `bmi1`, and `bmi2`.
-            unsafe {
-                Self::encode_tile_lossy_avx2(
-                    prev_state,
-                    has_mask,
-                    tw,
-                    th,
-                    eb,
-                    write_effective_eb,
-                    need_recon_state,
-                    scratch,
-                )
-            }
-        } else {
-            PortableTileOps::encode_tile_lossy(
-                prev_state,
-                has_mask,
-                tw,
-                th,
-                eb,
-                write_effective_eb,
-                need_recon_state,
-                scratch,
-            )
-        }
-    }
-
-    #[inline]
-    fn encode_tile_lossless(
-        prev_state: Option<&TileReconState>,
-        has_mask: bool,
-        tw: usize,
-        th: usize,
-        need_recon_state: bool,
-        scratch: &mut TileScratch,
-    ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
-        if has_avx2_fma_bmi2() {
-            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
-            // `avx2`, `fma`, `bmi1`, and `bmi2`.
-            unsafe {
-                Self::encode_tile_lossless_avx2(
-                    prev_state,
-                    has_mask,
-                    tw,
-                    th,
-                    need_recon_state,
-                    scratch,
-                )
-            }
-        } else {
-            PortableTileOps::encode_tile_lossless(
-                prev_state,
-                has_mask,
-                tw,
-                th,
-                need_recon_state,
-                scratch,
-            )
-        }
-    }
-
-    #[inline]
-    fn decode_tile_lossy(
-        l1_slice: &[u8],
-        l2_slice: &[u8],
-        l3_slice: &[u8],
-        has_prev: bool,
-        tw: usize,
-        th: usize,
-        header_eb: f32,
-        expect_effective_eb: bool,
-        target_level: u8,
-        scratch: &mut TileScratch,
-    ) -> Result<bool, GridError> {
-        if has_avx2_fma_bmi2() {
-            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
-            // `avx2`, `fma`, `bmi1`, and `bmi2`.
-            unsafe {
-                Self::decode_tile_lossy_avx2(
-                    l1_slice,
-                    l2_slice,
-                    l3_slice,
-                    has_prev,
-                    tw,
-                    th,
-                    header_eb,
-                    expect_effective_eb,
-                    target_level,
-                    scratch,
-                )
-            }
-        } else {
-            PortableTileOps::decode_tile_lossy(
-                l1_slice,
-                l2_slice,
-                l3_slice,
-                has_prev,
-                tw,
-                th,
-                header_eb,
-                expect_effective_eb,
-                target_level,
-                scratch,
-            )
-        }
-    }
-
-    #[inline]
-    fn decode_tile_lossless(
-        l1_slice: &[u8],
-        l2_slice: &[u8],
-        l3_slice: &[u8],
-        has_prev: bool,
-        tw: usize,
-        th: usize,
-        target_level: u8,
-        scratch: &mut TileScratch,
-    ) -> Result<bool, GridError> {
-        if has_avx2_fma_bmi2() {
-            // SAFETY: `has_avx2_fma_bmi2()` verified runtime CPU support for
-            // `avx2`, `fma`, `bmi1`, and `bmi2`.
-            unsafe {
-                Self::decode_tile_lossless_avx2(
-                    l1_slice,
-                    l2_slice,
-                    l3_slice,
-                    has_prev,
-                    tw,
-                    th,
-                    target_level,
-                    scratch,
-                )
-            }
-        } else {
-            PortableTileOps::decode_tile_lossless(
-                l1_slice,
-                l2_slice,
-                l3_slice,
-                has_prev,
-                tw,
-                th,
-                target_level,
-                scratch,
-            )
-        }
-    }
-}
-
-fn dispatch_encode_grid(
-    spec: &GridSpec,
-    values: &[f32],
-    bound: ErrorBound,
-    tile_size: u32,
-) -> Result<Vec<u8>, GridError> {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma_bmi2() {
-        return encode_grid_with_ops::<Avx2TileOps>(spec, values, bound, tile_size);
-    }
-    encode_grid_with_ops::<PortableTileOps>(spec, values, bound, tile_size)
-}
-
-fn dispatch_decode_frame(
-    data: &[u8],
-    frame_idx: u32,
-    level: DecodeLevel,
-) -> Result<DecodedGrid, GridError> {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma_bmi2() {
-        return decode_frame_with_ops::<Avx2TileOps>(data, frame_idx, level);
-    }
-    decode_frame_with_ops::<PortableTileOps>(data, frame_idx, level)
-}
-
-fn dispatch_decode_roi(
-    data: &[u8],
-    frame_idx: u32,
-    roi: Roi,
-    level: DecodeLevel,
-) -> Result<DecodedGrid, GridError> {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma_bmi2() {
-        return decode_roi_with_ops::<Avx2TileOps>(data, frame_idx, roi, level);
-    }
-    decode_roi_with_ops::<PortableTileOps>(data, frame_idx, roi, level)
-}
+/// Maximum retained thread-local scratch capacity for `sub_gridpack_decode_f32_into`
+/// (`16_777_216` f32s = 64 MiB, covering up to `4096x4096` frames hot without page faults).
+const MAX_TLS_SCRATCH_ELEMS: usize = 16 * 1024 * 1024;
 
 /// 16-byte aligned allocation header so a single `sub_gridpack_free(void *ptr)`
 /// safely releases both `uint8_t*` and `float*` buffers with exact Rust Layout.
@@ -421,6 +95,7 @@ enum Slot {
 thread_local! {
     static LAST_ERROR: RefCell<Slot> = const { RefCell::new(Slot::Empty) };
     static LAST_CODE: RefCell<i32> = const { RefCell::new(0) };
+    static DECODE_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 fn clear_error() {
@@ -720,7 +395,7 @@ pub unsafe extern "C" fn sub_gridpack_encode_f32(
             },
         };
         let vals = unsafe { slice::from_raw_parts(values, value_count) };
-        match dispatch_encode_grid(&grid_spec, vals, bound, tile_size) {
+        match encode_grid(&grid_spec, vals, bound, tile_size) {
             Ok(encoded) => match alloc_bytes(&encoded) {
                 Ok(ptr) => {
                     unsafe {
@@ -783,7 +458,7 @@ pub unsafe extern "C" fn sub_gridpack_decode_f32(
                 return code;
             }
         };
-        match dispatch_decode_frame(bytes, frame_idx, dec_level) {
+        match decode_frame(bytes, frame_idx, dec_level) {
             Ok(grid) => match alloc_f32s(&grid.values) {
                 Ok(ptr) => {
                     unsafe {
@@ -802,6 +477,138 @@ pub unsafe extern "C" fn sub_gridpack_decode_f32(
             Err(err) => {
                 set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
                 SUB_GRIDPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
+/// # Safety
+/// `sgp` must be readable for `sgp_len` bytes. `out_buf` must be writable for at least
+/// `out_cap` `f32` elements (and must not overlap `sgp`). `out_width` and `out_height`
+/// must be valid writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sub_gridpack_decode_f32_into(
+    sgp: *const u8,
+    sgp_len: usize,
+    frame_idx: u32,
+    level: u32,
+    out_buf: *mut f32,
+    out_cap: usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if out_buf.is_null() || out_width.is_null() || out_height.is_null() {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null output pointer");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        if out_cap > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+            set_error(SUB_GRIDPACK_ERR_ARG, "invalid out_cap");
+            return SUB_GRIDPACK_ERR_ARG;
+        }
+        let bytes = match unsafe { slice_from_raw_bytes(sgp, sgp_len) } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let dec_level = match parse_level(level) {
+            Ok(l) => l,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let hdr = match read_header(bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                return SUB_GRIDPACK_ERR_CODEC;
+            }
+        };
+        if frame_idx >= hdr.frame_count {
+            set_error(SUB_GRIDPACK_ERR_CODEC, "frame index out of range");
+            return SUB_GRIDPACK_ERR_CODEC;
+        }
+        let stride = match dec_level {
+            DecodeLevel::L1Coarse => 4u32,
+            DecodeLevel::L2Mid => 2u32,
+            DecodeLevel::L3Full => 1u32,
+        };
+        let expected_w = hdr.width.div_ceil(stride);
+        let expected_h = hdr.height.div_ceil(stride);
+        let Some(expected_len) = (expected_w as usize).checked_mul(expected_h as usize) else {
+            set_error(SUB_GRIDPACK_ERR_CODEC, "decoded grid size overflow");
+            return SUB_GRIDPACK_ERR_CODEC;
+        };
+        if out_cap < expected_len {
+            set_error(SUB_GRIDPACK_ERR_ARG, "output buffer capacity too small");
+            return SUB_GRIDPACK_ERR_ARG;
+        }
+
+        let copy_and_finish = |buf: &mut Vec<f32>, cap_tls: bool| -> i32 {
+            match decode_frame_into(bytes, frame_idx, dec_level, buf) {
+                Ok(meta) => {
+                    let n = buf.len();
+                    if n > out_cap {
+                        set_error(SUB_GRIDPACK_ERR_ARG, "output buffer capacity too small");
+                        return SUB_GRIDPACK_ERR_ARG;
+                    }
+                    let byte_len = n * std::mem::size_of::<f32>();
+                    if byte_len > 0 {
+                        // SAFETY: `buf` is a freshly decoded internal Rust Vec (non-overlapping
+                        // with caller's `out_buf`), `n <= out_cap`, and `out_buf` is valid for
+                        // `out_cap * sizeof(float)` bytes by C API contract.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                buf.as_ptr().cast::<u8>(),
+                                out_buf.cast::<u8>(),
+                                byte_len,
+                            );
+                        }
+                    }
+                    if cap_tls && buf.capacity() > MAX_TLS_SCRATCH_ELEMS {
+                        buf.clear();
+                        buf.shrink_to_fit();
+                    }
+                    unsafe {
+                        out_width.write(meta.width);
+                        out_height.write(meta.height);
+                    }
+                    clear_error();
+                    SUB_GRIDPACK_OK
+                }
+                Err(err) => {
+                    if cap_tls && buf.capacity() > MAX_TLS_SCRATCH_ELEMS {
+                        buf.clear();
+                        buf.shrink_to_fit();
+                    }
+                    set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                    SUB_GRIDPACK_ERR_CODEC
+                }
+            }
+        };
+
+        match DECODE_SCRATCH.try_with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                Some(copy_and_finish(&mut buf, true))
+            } else {
+                None
+            }
+        }) {
+            Ok(Some(code)) => code,
+            _ => {
+                let mut fallback = Vec::new();
+                copy_and_finish(&mut fallback, false)
             }
         }
     }));
@@ -855,7 +662,7 @@ pub unsafe extern "C" fn sub_gridpack_decode_roi_f32(
             width: c_roi.width,
             height: c_roi.height,
         };
-        match dispatch_decode_roi(bytes, frame_idx, core_roi, dec_level) {
+        match decode_roi(bytes, frame_idx, core_roi, dec_level) {
             Ok(grid) => match alloc_f32s(&grid.values) {
                 Ok(ptr) => {
                     unsafe {
@@ -921,6 +728,9 @@ pub unsafe extern "C" fn sub_gridpack_free(ptr: *mut c_void) {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+    use sub_gridpack_core::dispatch::{
+        decode_frame_with_ops, decode_roi_with_ops, encode_grid_with_ops, PortableTileOps,
+    };
 
     fn synthetic_terrain(w: u32, h: u32) -> Vec<f32> {
         let mut out = Vec::with_capacity((w * h) as usize);
@@ -1022,7 +832,7 @@ mod tests {
                     SUB_GRIDPACK_OK
                 );
                 assert_eq!(info.version, sub_gridpack_core::VERSION);
-                assert_eq!(info.version, 3);
+                assert_eq!(info.version, 4);
                 assert_eq!(info.width, w);
                 assert_eq!(info.height, h);
                 assert_eq!(info.frame_count, 1);
@@ -1093,6 +903,71 @@ mod tests {
                         assert_eq!(full_v.to_bits(), roi_v.to_bits());
                     }
                 }
+
+                // Hot-buffer caller-owned decode_f32_into parity + bounds checks
+                let mut into_buf = vec![0.0f32; (w * h) as usize];
+                let mut into_w = 12345u32;
+                let mut into_h = 54321u32;
+                assert_eq!(
+                    sub_gridpack_decode_f32_into(
+                        sgp_ptr,
+                        sgp_len,
+                        0,
+                        SUB_GRIDPACK_LEVEL_L3,
+                        into_buf.as_mut_ptr(),
+                        into_buf.len() - 1,
+                        &mut into_w,
+                        &mut into_h,
+                    ),
+                    SUB_GRIDPACK_ERR_ARG
+                );
+                assert_eq!((into_w, into_h), (12345, 54321));
+                assert_eq!(
+                    sub_gridpack_decode_f32_into(
+                        sgp_ptr,
+                        sgp_len,
+                        0,
+                        SUB_GRIDPACK_LEVEL_L3,
+                        into_buf.as_mut_ptr(),
+                        into_buf.len(),
+                        &mut into_w,
+                        &mut into_h,
+                    ),
+                    SUB_GRIDPACK_OK
+                );
+                assert_eq!((into_w, into_h), (w, h));
+                for (i, (&a, &b)) in full.iter().zip(into_buf.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "decode_f32_into mismatch at {i}");
+                }
+                // Reuse the same caller buffer for L1 coarse preview
+                assert_eq!(
+                    sub_gridpack_decode_f32_into(
+                        sgp_ptr,
+                        sgp_len,
+                        0,
+                        SUB_GRIDPACK_LEVEL_L1,
+                        into_buf.as_mut_ptr(),
+                        into_buf.len(),
+                        &mut into_w,
+                        &mut into_h,
+                    ),
+                    SUB_GRIDPACK_OK
+                );
+                assert_eq!((into_w, into_h), (w.div_ceil(4), h.div_ceil(4)));
+                // Out-of-range frame index returns ERR_CODEC
+                assert_eq!(
+                    sub_gridpack_decode_f32_into(
+                        sgp_ptr,
+                        sgp_len,
+                        5,
+                        SUB_GRIDPACK_LEVEL_L3,
+                        into_buf.as_mut_ptr(),
+                        into_buf.len(),
+                        &mut into_w,
+                        &mut into_h,
+                    ),
+                    SUB_GRIDPACK_ERR_CODEC
+                );
 
                 // Invalid level returns ERR_ARG
                 let mut bad_ptr: *mut f32 = ptr::null_mut();

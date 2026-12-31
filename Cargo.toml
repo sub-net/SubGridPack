@@ -2,13 +2,14 @@
 resolver = "2"
 members = [
     "crates/sub-gridpack-core",
+    "crates/sub-gridpack-simd",
     "crates/sub-gridpack-cli",
     "crates/sub-gridpack-ffi",
     "crates/sub-gridpack-wasm",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.87"
 license-file = "LICENSE"

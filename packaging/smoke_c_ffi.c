@@ -119,7 +119,7 @@ static int run_orientation_case(uint8_t origin_bottom_left) {
         fprintf(stderr, "smoke: header_info failed (rc=%d): %s\n", rc, sub_gridpack_error());
         goto cleanup;
     }
-    if (info.version != 3u || info.width != width || info.height != height ||
+    if (info.version != 4u || info.width != width || info.height != height ||
         info.frame_count != 1u || info.tile_size != 128u ||
         info.tile_cols != 2u || info.tile_rows != 2u ||
         (info.flags & SUB_GRIDPACK_FLAG_HAS_NODATA) == 0u ||
@@ -145,6 +145,40 @@ static int run_orientation_case(uint8_t origin_bottom_left) {
     if (rc != SUB_GRIDPACK_OK || !l3 || dw != width || dh != height) {
         fprintf(stderr, "smoke: L3 decode failed: %s\n", sub_gridpack_error());
         goto cleanup;
+    }
+
+    /* Hot-buffer caller-owned decode_f32_into: undersized check + bit-exact match. */
+    {
+        float *l3_into = (float *)malloc(total * sizeof(float));
+        uint32_t iw = 999u, ih = 999u;
+        if (!l3_into) {
+            fprintf(stderr, "smoke: malloc l3_into failed\n");
+            goto cleanup;
+        }
+        rc = sub_gridpack_decode_f32_into(
+            sgp, sgp_len, 0u, SUB_GRIDPACK_LEVEL_L3, l3_into, total - 1u, &iw, &ih
+        );
+        if (rc != SUB_GRIDPACK_ERR_ARG || iw != 999u || ih != 999u) {
+            fprintf(stderr, "smoke: expected ERR_ARG for undersized decode_f32_into (rc=%d)\n", rc);
+            free(l3_into);
+            goto cleanup;
+        }
+        rc = sub_gridpack_decode_f32_into(
+            sgp, sgp_len, 0u, SUB_GRIDPACK_LEVEL_L3, l3_into, total, &iw, &ih
+        );
+        if (rc != SUB_GRIDPACK_OK || iw != width || ih != height) {
+            fprintf(stderr, "smoke: decode_f32_into failed: %s\n", sub_gridpack_error());
+            free(l3_into);
+            goto cleanup;
+        }
+        for (size_t i = 0; i < total; ++i) {
+            if (f32_to_bits(l3[i]) != f32_to_bits(l3_into[i])) {
+                fprintf(stderr, "smoke: decode_f32_into bit mismatch at cell %zu\n", i);
+                free(l3_into);
+                goto cleanup;
+            }
+        }
+        free(l3_into);
     }
 
     for (size_t i = 0; i < total; ++i) {

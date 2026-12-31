@@ -222,7 +222,7 @@ mod tests {
         let sgp = encode_f32_inner(w, h, &data, eb, 128).unwrap();
 
         let json = read_header_json_inner(&sgp).unwrap();
-        assert!(json.contains("\"version\":3"));
+        assert!(json.contains("\"version\":4"));
         assert!(json.contains("\"width\":160"));
         assert!(json.contains("\"height\":144"));
         assert!(json.contains("\"tile_size\":128"));

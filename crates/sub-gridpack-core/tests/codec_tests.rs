@@ -69,10 +69,29 @@ fn assert_error_bound(orig: &[f32], dec: &[f32], eb: f32, nodata_bits: Option<u3
                 "valid cell {idx} collided with finite NoData sentinel 0x{nd:08x} (orig={a}, dec={b})"
             );
         }
-        let err = (f64::from(a) - f64::from(b)).abs();
+        let fa = f64::from(a);
+        let fb = -f64::from(b);
+        let s = fa + fb;
+        let v = s - fa;
+        let e = (fa - (s - v)) + (fb - v);
+        let abs_s = s.abs();
+        let eb_f64 = f64::from(eb);
+        let exact_ok = if abs_s < eb_f64 {
+            true
+        } else if abs_s > eb_f64 {
+            false
+        } else if s > 0.0 {
+            e <= 0.0
+        } else if s < 0.0 {
+            e >= 0.0
+        } else {
+            e == 0.0
+        };
         assert!(
-            err <= f64::from(eb),
-            "error bound violated at cell {idx}: orig={a}, dec={b}, err={err} > eb={eb}"
+            exact_ok,
+            "exact error bound violated at cell {idx}: orig={a} (0x{:08x}), dec={b} (0x{:08x}), s={s}, e={e}, eb={eb}",
+            a.to_bits(),
+            b.to_bits()
         );
     }
 }
@@ -755,7 +774,7 @@ fn adversarial_headers_streams_and_non_finite_rejection() {
 
 #[test]
 fn scalar_and_parallel_bit_exact_parity_across_modes_and_rois() {
-    assert_eq!(VERSION, 3);
+    assert_eq!(VERSION, 4);
 
     // Multi-tile grids (including non-multiple edge tiles and 256-tile mode).
     for &(w, h, tile_size) in &[(512u32, 384u32, 128u32), (300, 270, 64), (520, 515, 256)] {
@@ -941,103 +960,205 @@ fn pframe_outliers_extq_and_degenerate_tile_shapes() {
 fn dispatch_tile_ops_hooks_and_defensive_bounds() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use sub_gridpack_core::dispatch::{
-        decode_frame_scalar_with_ops, decode_frame_with_ops, decode_roi_scalar_with_ops,
-        decode_roi_with_ops, decode_tile_lossless_inline, decode_tile_lossy_inline,
-        encode_grid_scalar_with_ops, encode_grid_with_ops, encode_series_scalar_with_ops,
-        encode_series_with_ops, encode_tile_lossless_inline, encode_tile_lossy_inline,
-        EncodedTileLevels, PortableTileOps, TileOps, TileReconState, TileScratch,
+        decode_frame_scalar_with_ops, decode_frame_scalar_with_ops_into, decode_frame_with_ops,
+        decode_frame_with_ops_into, decode_refine_iframe_from_coarse_deq_inline,
+        decode_refine_lossless_inline, decode_roi_scalar_with_ops, decode_roi_scalar_with_ops_into,
+        decode_roi_with_ops, decode_roi_with_ops_into, decode_tile_lossless_with_kernels,
+        decode_tile_lossy_with_kernels, decode_tile_lossy_with_rans, encode_grid_scalar_with_ops,
+        encode_grid_with_ops, encode_rans_with_scratch_inline, encode_refine_lossless_inline,
+        encode_refine_lossy_iframe_inline, encode_refine_lossy_pframe_compact_inline,
+        encode_series_scalar_with_ops, encode_series_with_ops, encode_tile_lossless_with_kernels,
+        encode_tile_lossy_with_kernels, reconstruct_pframe_from_delta_inline, KernelTileOps,
+        PortableStzKernels, PortableTileOps, QuantAcc, RansDecoder, RansEncScratch, RansError,
+        RansScratch, ScalarRansDecoder, StzKernels, TileScratch, XorAcc, XorDecRef,
     };
 
-    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RANS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static STZ_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    struct CountingOps;
+    struct CountingKernels;
 
-    impl TileOps for CountingOps {
-        fn encode_tile_lossy(
-            prev_state: Option<&TileReconState>,
-            has_mask: bool,
-            tw: usize,
-            th: usize,
-            eb: f32,
-            write_effective_eb: bool,
-            need_recon_state: bool,
-            scratch: &mut TileScratch,
-        ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            encode_tile_lossy_inline(
-                prev_state,
-                has_mask,
-                tw,
-                th,
-                eb,
-                write_effective_eb,
-                need_recon_state,
-                scratch,
-            )
+    impl RansDecoder for CountingKernels {
+        fn decode_u8_into_slice(
+            encoded: &[u8],
+            out: &mut [u8],
+            scratch: &mut RansScratch,
+        ) -> Result<(), RansError> {
+            RANS_CALLS.fetch_add(1, Ordering::Relaxed);
+            ScalarRansDecoder::decode_u8_into_slice(encoded, out, scratch)
         }
 
-        fn encode_tile_lossless(
-            prev_state: Option<&TileReconState>,
-            has_mask: bool,
-            tw: usize,
-            th: usize,
-            need_recon_state: bool,
-            scratch: &mut TileScratch,
-        ) -> Result<(EncodedTileLevels, Option<TileReconState>), GridError> {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            encode_tile_lossless_inline(prev_state, has_mask, tw, th, need_recon_state, scratch)
-        }
-
-        fn decode_tile_lossy(
-            l1_slice: &[u8],
-            l2_slice: &[u8],
-            l3_slice: &[u8],
-            has_prev: bool,
-            tw: usize,
-            th: usize,
-            header_eb: f32,
-            expect_effective_eb: bool,
-            target_level: u8,
-            scratch: &mut TileScratch,
-        ) -> Result<bool, GridError> {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            decode_tile_lossy_inline(
-                l1_slice,
-                l2_slice,
-                l3_slice,
-                has_prev,
-                tw,
-                th,
-                header_eb,
-                expect_effective_eb,
-                target_level,
-                scratch,
-            )
-        }
-
-        fn decode_tile_lossless(
-            l1_slice: &[u8],
-            l2_slice: &[u8],
-            l3_slice: &[u8],
-            has_prev: bool,
-            tw: usize,
-            th: usize,
-            target_level: u8,
-            scratch: &mut TileScratch,
-        ) -> Result<bool, GridError> {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            decode_tile_lossless_inline(
-                l1_slice,
-                l2_slice,
-                l3_slice,
-                has_prev,
-                tw,
-                th,
-                target_level,
-                scratch,
-            )
+        fn decode_dequant_f32_into_slice(
+            encoded: &[u8],
+            deq_lut: &[f32; 256],
+            out: &mut [f32],
+            scratch: &mut RansScratch,
+        ) -> Result<(), RansError> {
+            RANS_CALLS.fetch_add(1, Ordering::Relaxed);
+            ScalarRansDecoder::decode_dequant_f32_into_slice(encoded, deq_lut, out, scratch)
         }
     }
+
+    impl StzKernels for CountingKernels {
+        fn encode_rans_with_scratch(
+            symbols: &[u8],
+            num_splits: u16,
+            scratch: &mut RansEncScratch,
+            out: &mut Vec<u8>,
+        ) -> Result<(), RansError> {
+            RANS_CALLS.fetch_add(1, Ordering::Relaxed);
+            encode_rans_with_scratch_inline(symbols, num_splits, scratch, out)
+        }
+
+        fn decode_refine_iframe_from_coarse_deq(
+            coarse: &[f32],
+            dst: &mut [f32],
+            b_grid: &mut [f32],
+            w: usize,
+            h: usize,
+            deq: &[f32],
+            patches: &[(u32, f32)],
+            patch_base: usize,
+        ) {
+            STZ_CALLS.fetch_add(1, Ordering::Relaxed);
+            decode_refine_iframe_from_coarse_deq_inline(
+                coarse, dst, b_grid, w, h, deq, patches, patch_base,
+            );
+        }
+
+        fn reconstruct_pframe_from_delta(
+            delta: &[f32],
+            prev: &[f32],
+            coarse_recon: &[f32],
+            recon: &mut [f32],
+            w: usize,
+            h: usize,
+            prev_w: usize,
+            prev_stride: usize,
+            target_patches: &[(u32, f32)],
+        ) {
+            STZ_CALLS.fetch_add(1, Ordering::Relaxed);
+            reconstruct_pframe_from_delta_inline(
+                delta,
+                prev,
+                coarse_recon,
+                recon,
+                w,
+                h,
+                prev_w,
+                prev_stride,
+                target_patches,
+            );
+        }
+
+        fn encode_refine_lossy_iframe(
+            coarse: &[f32],
+            tile_filled: &[f32],
+            tw: usize,
+            tile_stride: usize,
+            w: usize,
+            h: usize,
+            eb: f32,
+            step: f32,
+            write_dst: bool,
+            dst: &mut [f32],
+            b_grid: &mut [f32],
+            c_grid: &mut [f32],
+            q: &mut QuantAcc<'_>,
+        ) {
+            STZ_CALLS.fetch_add(1, Ordering::Relaxed);
+            encode_refine_lossy_iframe_inline(
+                coarse,
+                tile_filled,
+                tw,
+                tile_stride,
+                w,
+                h,
+                eb,
+                step,
+                write_dst,
+                dst,
+                b_grid,
+                c_grid,
+                q,
+            );
+        }
+
+        fn encode_refine_lossy_pframe_compact(
+            coarse_delta: &[f32],
+            coarse_recon: &[f32],
+            tile_filled: &[f32],
+            tw: usize,
+            t_stride: usize,
+            prev: &[f32],
+            prev_w: usize,
+            p_stride: usize,
+            w: usize,
+            h: usize,
+            eb: f32,
+            step: f32,
+            write_delta: bool,
+            delta_dst: &mut [f32],
+            write_recon: bool,
+            recon_dst: &mut [f32],
+            b_grid: &mut [f32],
+            c_grid: &mut [f32],
+            q: &mut QuantAcc<'_>,
+        ) {
+            STZ_CALLS.fetch_add(1, Ordering::Relaxed);
+            encode_refine_lossy_pframe_compact_inline(
+                coarse_delta,
+                coarse_recon,
+                tile_filled,
+                tw,
+                t_stride,
+                prev,
+                prev_w,
+                p_stride,
+                w,
+                h,
+                eb,
+                step,
+                write_delta,
+                delta_dst,
+                write_recon,
+                recon_dst,
+                b_grid,
+                c_grid,
+                q,
+            );
+        }
+
+        fn encode_refine_lossless(
+            delta: &mut [f32],
+            w: usize,
+            h: usize,
+            tile_filled: &[f32],
+            prev_filled: Option<&[f32]>,
+            tw: usize,
+            stride: usize,
+            xor: &mut XorAcc<'_>,
+        ) {
+            STZ_CALLS.fetch_add(1, Ordering::Relaxed);
+            encode_refine_lossless_inline(delta, w, h, tile_filled, prev_filled, tw, stride, xor);
+        }
+
+        fn decode_refine_lossless(
+            delta: &mut [f32],
+            recon: &mut [f32],
+            w: usize,
+            h: usize,
+            prev: Option<&[f32]>,
+            prev_w: usize,
+            prev_stride: usize,
+            xor: &mut XorDecRef<'_>,
+        ) {
+            STZ_CALLS.fetch_add(1, Ordering::Relaxed);
+            decode_refine_lossless_inline(delta, recon, w, h, prev, prev_w, prev_stride, xor);
+        }
+    }
+
+    type CountingOps = KernelTileOps<CountingKernels>;
 
     let spec = base_spec(160, 140);
     let f0 = synth_terrain(160, 140);
@@ -1049,6 +1170,7 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         height: 90,
     };
 
+    let mut reuse_buf = Vec::new();
     for bound in [ErrorBound::Abs(1e-3), ErrorBound::Lossless] {
         let p_grid = encode_grid_with_ops::<PortableTileOps>(&spec, &f0, bound, 64).unwrap();
         let c_grid = encode_grid_with_ops::<CountingOps>(&spec, &f0, bound, 64).unwrap();
@@ -1069,14 +1191,31 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         let cf = decode_frame_with_ops::<CountingOps>(&p_series, 1, DecodeLevel::L3Full).unwrap();
         let csf =
             decode_frame_scalar_with_ops::<CountingOps>(&p_series, 1, DecodeLevel::L3Full).unwrap();
-        for (a, (b, c)) in pf
+        let meta_f = decode_frame_with_ops_into::<CountingOps>(
+            &p_series,
+            1,
+            DecodeLevel::L3Full,
+            &mut reuse_buf,
+        )
+        .unwrap();
+        assert_eq!(meta_f, pf.meta());
+        for (a, (b, (c, d))) in pf
             .values
             .iter()
-            .zip(cf.values.iter().zip(csf.values.iter()))
+            .zip(cf.values.iter().zip(csf.values.iter().zip(reuse_buf.iter())))
         {
             assert_eq!(a.to_bits(), b.to_bits());
             assert_eq!(a.to_bits(), c.to_bits());
+            assert_eq!(a.to_bits(), d.to_bits());
         }
+        let meta_fs = decode_frame_scalar_with_ops_into::<CountingOps>(
+            &p_series,
+            1,
+            DecodeLevel::L3Full,
+            &mut reuse_buf,
+        )
+        .unwrap();
+        assert_eq!(meta_fs, pf.meta());
 
         let pr = decode_roi_with_ops::<PortableTileOps>(&p_series, 1, roi, DecodeLevel::L3Full)
             .unwrap();
@@ -1084,36 +1223,289 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         let csr =
             decode_roi_scalar_with_ops::<CountingOps>(&p_series, 1, roi, DecodeLevel::L3Full)
                 .unwrap();
-        for (a, (b, c)) in pr
+        let meta_r = decode_roi_with_ops_into::<CountingOps>(
+            &p_series,
+            1,
+            roi,
+            DecodeLevel::L3Full,
+            &mut reuse_buf,
+        )
+        .unwrap();
+        assert_eq!(meta_r, pr.meta());
+        for (a, (b, (c, d))) in pr
             .values
             .iter()
-            .zip(cr.values.iter().zip(csr.values.iter()))
+            .zip(cr.values.iter().zip(csr.values.iter().zip(reuse_buf.iter())))
         {
             assert_eq!(a.to_bits(), b.to_bits());
             assert_eq!(a.to_bits(), c.to_bits());
+            assert_eq!(a.to_bits(), d.to_bits());
         }
+        let meta_rs = decode_roi_scalar_with_ops_into::<CountingOps>(
+            &p_series,
+            1,
+            roi,
+            DecodeLevel::L3Full,
+            &mut reuse_buf,
+        )
+        .unwrap();
+        assert_eq!(meta_rs, pr.meta());
     }
 
-    assert!(CALLS.load(Ordering::Relaxed) > 0);
+    assert!(RANS_CALLS.load(Ordering::Relaxed) > 0);
+    assert!(STZ_CALLS.load(Ordering::Relaxed) > 0);
 
-    // Defensive bounds checks on direct inline entry points.
+    // Defensive bounds checks on direct kernel entry points.
     let mut scratch = TileScratch::default();
     assert!(matches!(
-        encode_tile_lossy_inline(None, false, 0, 64, 1e-3, false, false, &mut scratch),
+        encode_tile_lossy_with_kernels::<PortableStzKernels>(
+            None, false, 0, 64, 1e-3, false, false, &mut scratch
+        ),
         Err(GridError::InvalidTileSize(64))
     ));
     assert!(matches!(
-        encode_tile_lossy_inline(None, false, 257, 64, 1e-3, false, false, &mut scratch),
+        encode_tile_lossy_with_kernels::<PortableStzKernels>(
+            None, false, 257, 64, 1e-3, false, false, &mut scratch
+        ),
         Err(GridError::InvalidTileSize(257))
     ));
     assert!(matches!(
-        decode_tile_lossy_inline(&[], &[], &[], false, 0, 64, 1e-3, false, 3, &mut scratch),
+        encode_tile_lossless_with_kernels::<PortableStzKernels>(
+            None, false, 0, 64, false, &mut scratch
+        ),
         Err(GridError::InvalidTileSize(64))
     ));
     assert!(matches!(
-        decode_tile_lossless_inline(&[], &[], &[], false, 257, 64, 3, &mut scratch),
+        decode_tile_lossy_with_kernels::<PortableStzKernels>(
+            &[], &[], &[], false, 0, 64, 1e-3, false, 3, &mut scratch
+        ),
+        Err(GridError::InvalidTileSize(64))
+    ));
+    assert!(matches!(
+        decode_tile_lossy_with_rans::<ScalarRansDecoder>(
+            &[], &[], &[], false, 257, 64, 1e-3, false, 3, &mut scratch
+        ),
         Err(GridError::InvalidTileSize(257))
     ));
+    assert!(matches!(
+        decode_tile_lossless_with_kernels::<PortableStzKernels>(
+            &[], &[], &[], false, 257, 64, 3, &mut scratch
+        ),
+        Err(GridError::InvalidTileSize(257))
+    ));
+}
+
+#[test]
+fn decode_into_reuses_allocation_and_clears_on_error() {
+    use sub_gridpack_core::{
+        decode_frame_into, decode_frame_scalar_into, decode_roi_into, decode_roi_scalar_into,
+    };
+
+    let w = 520u32;
+    let h = 515u32;
+    let nd_bits = (-9999.0f32).to_bits();
+    let mut spec = base_spec(w, h);
+    spec.nodata_bits = Some(nd_bits);
+    let mut data = synth_terrain(w as usize, h as usize);
+    for i in (0..data.len()).step_by(37) {
+        data[i] = f32::from_bits(nd_bits);
+    }
+
+    // t=256 has 3x3 tiles (num_tile_rows < num_threads on multi-core hosts), exercising
+    // the zero-.to_vec() parallel column-slice scatter path.
+    let sgp = encode_grid(&spec, &data, ErrorBound::Abs(1e-3), 256).unwrap();
+    let expected_full = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+
+    // Pre-allocate oversized buffer filled with sentinel to prove zero-reallocation reuse.
+    let full_len = (w * h) as usize;
+    let mut out = vec![f32::from_bits(0xDEAD_BEEF); full_len + 1024];
+    let orig_ptr = out.as_ptr();
+    let orig_cap = out.capacity();
+
+    let meta = decode_frame_into(&sgp, 0, DecodeLevel::L3Full, &mut out).unwrap();
+    assert_eq!(meta, expected_full.meta());
+    assert_eq!(out.len(), full_len);
+    assert_eq!(out.as_ptr(), orig_ptr, "decode_frame_into unexpectedly reallocated");
+    assert_eq!(out.capacity(), orig_cap);
+    for (i, (&a, &b)) in out.iter().zip(expected_full.values.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "frame_into mismatch at {i}");
+    }
+
+    // Shrink into ROI (still reuses allocation without reallocating), then grow back to L3Full.
+    let roi = Roi {
+        x: 130,
+        y: 120,
+        width: 310,
+        height: 290,
+    };
+    let expected_roi = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full).unwrap();
+    let roi_meta = decode_roi_into(&sgp, 0, roi, DecodeLevel::L3Full, &mut out).unwrap();
+    assert_eq!(roi_meta, expected_roi.meta());
+    assert_eq!(out.as_ptr(), orig_ptr);
+    for (i, (&a, &b)) in out.iter().zip(expected_roi.values.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "roi_into mismatch at {i}");
+    }
+
+    // Scalar _into matches bit-exact too.
+    let roi_meta_s = decode_roi_scalar_into(&sgp, 0, roi, DecodeLevel::L3Full, &mut out).unwrap();
+    assert_eq!(roi_meta_s, expected_roi.meta());
+    for (i, (&a, &b)) in out.iter().zip(expected_roi.values.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "roi_scalar_into mismatch at {i}");
+    }
+
+    // Grow back from ROI len -> full len (still within orig_cap -> zero realloc).
+    let meta2 = decode_frame_scalar_into(&sgp, 0, DecodeLevel::L3Full, &mut out).unwrap();
+    assert_eq!(meta2, expected_full.meta());
+    assert_eq!(out.as_ptr(), orig_ptr);
+    for (i, (&a, &b)) in out.iter().zip(expected_full.values.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "frame_scalar_into mismatch at {i}");
+    }
+
+    // Corrupt tile payload (late error) returns Err and clears `out`.
+    let mut bad = sgp.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xFF;
+    assert!(decode_frame_into(&bad, 0, DecodeLevel::L3Full, &mut out).is_err());
+    assert!(out.is_empty());
+
+    // Early errors (empty/bad header, out-of-bounds frame, invalid ROI) must ALSO clear `out`
+    // across both scalar and parallel frame/ROI `_into` APIs.
+    let bad_roi = Roi {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 10,
+    };
+    let oob_roi = Roi {
+        x: w,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    for bad_input in [&[][..], b"BAD!"] {
+        out.resize(16, 42.0);
+        assert!(decode_frame_into(bad_input, 0, DecodeLevel::L3Full, &mut out).is_err());
+        assert!(out.is_empty());
+
+        out.resize(16, 42.0);
+        assert!(decode_frame_scalar_into(bad_input, 0, DecodeLevel::L3Full, &mut out).is_err());
+        assert!(out.is_empty());
+
+        out.resize(16, 42.0);
+        assert!(decode_roi_into(bad_input, 0, roi, DecodeLevel::L3Full, &mut out).is_err());
+        assert!(out.is_empty());
+
+        out.resize(16, 42.0);
+        assert!(decode_roi_scalar_into(bad_input, 0, roi, DecodeLevel::L3Full, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    out.resize(16, 42.0);
+    assert!(decode_frame_into(&sgp, 99, DecodeLevel::L3Full, &mut out).is_err());
+    assert!(out.is_empty());
+
+    out.resize(16, 42.0);
+    assert!(decode_frame_scalar_into(&sgp, 99, DecodeLevel::L3Full, &mut out).is_err());
+    assert!(out.is_empty());
+
+    for r in [bad_roi, oob_roi] {
+        out.resize(16, 42.0);
+        assert!(decode_roi_into(&sgp, 0, r, DecodeLevel::L3Full, &mut out).is_err());
+        assert!(out.is_empty());
+
+        out.resize(16, 42.0);
+        assert!(decode_roi_scalar_into(&sgp, 0, r, DecodeLevel::L3Full, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    // Deterministically exercise both parallel scatter branches (`num_tile_rows >= num_threads`
+    // and `num_tile_rows < num_threads`) when `parallel` is enabled.
+    #[cfg(feature = "parallel")]
+    {
+        for threads in [2usize, 8usize] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut par_out = Vec::new();
+                let m = decode_roi_into(&sgp, 0, roi, DecodeLevel::L3Full, &mut par_out).unwrap();
+                assert_eq!(m, expected_roi.meta());
+                for (i, (&a, &b)) in par_out.iter().zip(expected_roi.values.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "pool({threads}) roi_into mismatch at {i}"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn slow_quantizer_rejects_sub_ulp_f64_error_bound_overshoot() {
+    // Concrete boundary repro: exact error |(-2^-60) - 1.0| = 1 + 2^-60 > 1.0,
+    // which rounds to 1.0 in f64 subtraction if not checked with exact TwoSum.
+    let tiny_neg = -(2.0f32.powi(-60));
+    let nd_bits = (1.0f32 - 1.92f32).to_bits();
+    let mut spec = base_spec(2, 1);
+    spec.nodata_bits = Some(nd_bits);
+    let data = [1.0f32, tiny_neg];
+
+    let sgp = encode_grid(&spec, &data, ErrorBound::Abs(1.0), 64).unwrap();
+    let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
+    assert_error_bound(&data, &dec.values, 1.0, Some(nd_bits));
+    // Must have fallen back to exact outlier rather than reconstructing 1.0 (which overshoots by 2^-60).
+    assert_eq!(dec.values[1].to_bits(), tiny_neg.to_bits());
+}
+
+#[test]
+fn fused_lossy_decode_rejects_escape_symbols_without_side_streams() {
+    use sub_gridpack_core::dispatch::{
+        decode_tile_lossy_with_kernels, PortableStzKernels, TileScratch,
+    };
+    use sub_gridpack_core::rans::encode_rans;
+
+    // 4x1 tile: L1 has 1 cell (anchor only), L2 has 2 cells (1 L2 symbol), L3 has 4 cells (2 L3 symbols).
+    let mut l1 = Vec::new();
+    l1.push(0x10u8); // SUB_ALL_ZERO_Q, no NoData, no effective_eb
+    l1.extend_from_slice(&10.0f32.to_le_bytes());
+
+    let mut l2 = Vec::new();
+    l2.push(0x10u8); // L1 fine refinement: SUB_ALL_ZERO_Q (0 syms)
+    l2.push(0x10u8); // L2: SUB_ALL_ZERO_Q
+
+    for (label, syms) in [
+        ("single_outlier_0", vec![0u8, 0u8]),
+        ("single_extq_255", vec![255u8, 255u8]),
+        ("multi_with_outlier_0", vec![128u8, 0u8]),
+        ("multi_with_extq_255", vec![128u8, 255u8]),
+    ] {
+        let rans_bytes = encode_rans(&syms, 1).unwrap();
+        let mut l3 = Vec::new();
+        l3.push(0x00u8); // flags = 0: !all_zero, !has_ext_q, !has_outliers -> hits fused path
+        l3.extend_from_slice(&(rans_bytes.len() as u32).to_le_bytes());
+        l3.extend_from_slice(&rans_bytes);
+
+        let mut scratch = TileScratch::new();
+        let res = decode_tile_lossy_with_kernels::<PortableStzKernels>(
+            &l1,
+            &l2,
+            &l3,
+            false,
+            4,
+            1,
+            1e-3,
+            false,
+            3,
+            &mut scratch,
+        );
+        assert!(
+            matches!(res, Err(GridError::CorruptTilePayload(_))),
+            "{label}: expected CorruptTilePayload, got {res:?}"
+        );
+    }
 }
 
 #[test]

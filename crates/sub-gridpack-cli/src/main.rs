@@ -1,6 +1,5 @@
 //! `sub-gridpack` CLI: pack, unpack, roi, info, verify, measure.
 
-mod dispatch;
 mod inspect;
 mod measure;
 mod synthetic;
@@ -11,8 +10,7 @@ use std::io::{self, Write};
 use std::process;
 
 use sub_gridpack_core::{compute_rel_error_bound, DecodeLevel, ErrorBound, GridSpec, Roi};
-
-use crate::dispatch::{decode_frame, decode_roi, encode_grid, encode_series};
+use sub_gridpack_simd::{decode_frame, decode_roi, encode_grid, encode_series};
 
 use crate::inspect::{error_mode_name, inspect_container};
 use crate::measure::{compute_max_abs_err, run_measure, verify_roi_crop_exact, MeasureOptions};

@@ -1,0 +1,19 @@
+[package]
+name = "sub-gridpack-simd"
+description = "Runtime-dispatched SIMD kernels (AVX2 8-lane vpshufb rANS + STZ) for SubGridPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["raster", "compression", "simd", "avx2", "rans"]
+categories = ["science", "compression"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[dependencies]
+sub-gridpack-core = { path = "../sub-gridpack-core", features = ["parallel"] }

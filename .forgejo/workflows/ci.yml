@@ -22,6 +22,7 @@ jobs:
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked --no-default-features -p sub-gridpack-core
           cargo check --locked -p sub-gridpack-core --features parallel
+          cargo check --locked -p sub-gridpack-simd
           cargo check --locked -p sub-gridpack-cli
           cargo check --locked -p sub-gridpack-ffi
           cargo check --locked -p sub-gridpack-wasm

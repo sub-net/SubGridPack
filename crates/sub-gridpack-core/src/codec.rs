@@ -1,6 +1,5 @@
 //! Top-level `SGP1` encoding, progressive decoding, and random-access ROI extraction.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(feature = "parallel")]
@@ -114,6 +113,44 @@ pub struct Roi {
     pub height: u32,
 }
 
+/// Metadata of a decoded 2D raster or ROI with adjusted metric spatial coordinates.
+///
+/// Returned by [`decode_frame_into`] and [`decode_roi_into`] when writing samples
+/// into a caller-owned reusable `Vec<f32>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodedGridMeta {
+    pub width: u32,
+    pub height: u32,
+    pub frame_idx: u32,
+    pub level: DecodeLevel,
+    pub origin_x_m: f64,
+    pub origin_y_m: f64,
+    pub cell_size_x_m: f32,
+    pub cell_size_y_m: f32,
+    pub origin_bottom_left: bool,
+    pub nodata_bits: Option<u32>,
+}
+
+impl DecodedGridMeta {
+    /// Pair this metadata with decoded `values` into an owned [`DecodedGrid`].
+    #[inline]
+    pub fn into_grid(self, values: Vec<f32>) -> DecodedGrid {
+        DecodedGrid {
+            width: self.width,
+            height: self.height,
+            frame_idx: self.frame_idx,
+            level: self.level,
+            origin_x_m: self.origin_x_m,
+            origin_y_m: self.origin_y_m,
+            cell_size_x_m: self.cell_size_x_m,
+            cell_size_y_m: self.cell_size_y_m,
+            origin_bottom_left: self.origin_bottom_left,
+            nodata_bits: self.nodata_bits,
+            values,
+        }
+    }
+}
+
 /// Decoded 2D raster or ROI with adjusted metric spatial metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedGrid {
@@ -128,6 +165,25 @@ pub struct DecodedGrid {
     pub origin_bottom_left: bool,
     pub nodata_bits: Option<u32>,
     pub values: Vec<f32>,
+}
+
+impl DecodedGrid {
+    /// Extract the copyable metadata header without cloning `values`.
+    #[inline]
+    pub fn meta(&self) -> DecodedGridMeta {
+        DecodedGridMeta {
+            width: self.width,
+            height: self.height,
+            frame_idx: self.frame_idx,
+            level: self.level,
+            origin_x_m: self.origin_x_m,
+            origin_y_m: self.origin_y_m,
+            cell_size_x_m: self.cell_size_x_m,
+            cell_size_y_m: self.cell_size_y_m,
+            origin_bottom_left: self.origin_bottom_left,
+            nodata_bits: self.nodata_bits,
+        }
+    }
 }
 
 /// Encode a single 2D `f32` grid into an `SGP1` container.
@@ -623,15 +679,66 @@ pub fn decode_frame_scalar_with_ops<O: TileOps>(
     decode_frame_impl::<O>(sgp, frame_idx, level, false)
 }
 
-fn decode_frame_impl<O: TileOps>(
+/// Decode a full frame at the requested progressive `DecodeLevel` into a reusable
+/// caller-owned buffer `out`, avoiding fresh OS page faults on repeated decodes.
+///
+/// When `out.len() >= out_len`, `out` is truncated in-place without zero-filling;
+/// otherwise `out` is grown once to `out_len`. On error, `out` is cleared.
+pub fn decode_frame_into(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_frame_with_ops_into::<PortableTileOps>(sgp, frame_idx, level, out)
+}
+
+/// Decode a full frame into `out` using custom [`TileOps`].
+pub fn decode_frame_with_ops_into<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_frame_impl_into::<O>(sgp, frame_idx, level, cfg!(feature = "parallel"), out)
+}
+
+/// Decode a full frame strictly on the calling thread into a reusable `out` buffer.
+pub fn decode_frame_scalar_into(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_frame_scalar_with_ops_into::<PortableTileOps>(sgp, frame_idx, level, out)
+}
+
+/// Decode a full frame strictly on the calling thread into `out` using custom [`TileOps`].
+pub fn decode_frame_scalar_with_ops_into<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_frame_impl_into::<O>(sgp, frame_idx, level, false, out)
+}
+
+fn decode_frame_impl_into<O: TileOps>(
     sgp: &[u8],
     frame_idx: u32,
     level: DecodeLevel,
     use_parallel: bool,
-) -> Result<DecodedGrid, GridError> {
-    let header = SgpHeader::parse(sgp)?;
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    let header = match SgpHeader::parse(sgp) {
+        Ok(h) => h,
+        Err(err) => {
+            out.clear();
+            return Err(err);
+        }
+    };
     let (lw, lh) = header.level_dimensions(level);
-    decode_roi_with_header::<O>(
+    decode_roi_with_header_into::<O>(
         sgp,
         &header,
         frame_idx,
@@ -643,7 +750,19 @@ fn decode_frame_impl<O: TileOps>(
         },
         level,
         use_parallel,
+        out,
     )
+}
+
+fn decode_frame_impl<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    use_parallel: bool,
+) -> Result<DecodedGrid, GridError> {
+    let mut values = Vec::new();
+    let meta = decode_frame_impl_into::<O>(sgp, frame_idx, level, use_parallel, &mut values)?;
+    Ok(meta.into_grid(values))
 }
 
 /// Decode only tiles intersecting `roi` for `frame_idx` at `level`.
@@ -666,8 +785,9 @@ pub fn decode_roi_with_ops<O: TileOps>(
     roi: Roi,
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
-    let header = SgpHeader::parse(sgp)?;
-    decode_roi_with_header::<O>(sgp, &header, frame_idx, roi, level, cfg!(feature = "parallel"))
+    let mut values = Vec::new();
+    let meta = decode_roi_with_ops_into::<O>(sgp, frame_idx, roi, level, &mut values)?;
+    Ok(meta.into_grid(values))
 }
 
 /// Decode only tiles intersecting `roi` strictly on the calling thread.
@@ -687,8 +807,72 @@ pub fn decode_roi_scalar_with_ops<O: TileOps>(
     roi: Roi,
     level: DecodeLevel,
 ) -> Result<DecodedGrid, GridError> {
-    let header = SgpHeader::parse(sgp)?;
-    decode_roi_with_header::<O>(sgp, &header, frame_idx, roi, level, false)
+    let mut values = Vec::new();
+    let meta = decode_roi_scalar_with_ops_into::<O>(sgp, frame_idx, roi, level, &mut values)?;
+    Ok(meta.into_grid(values))
+}
+
+/// Decode only tiles intersecting `roi` for `frame_idx` at `level` into a reusable
+/// caller-owned buffer `out`.
+pub fn decode_roi_into(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_roi_with_ops_into::<PortableTileOps>(sgp, frame_idx, roi, level, out)
+}
+
+/// Decode only tiles intersecting `roi` into `out` using custom [`TileOps`].
+pub fn decode_roi_with_ops_into<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_roi_impl_into::<O>(sgp, frame_idx, roi, level, cfg!(feature = "parallel"), out)
+}
+
+/// Decode only tiles intersecting `roi` strictly on the calling thread into `out`.
+pub fn decode_roi_scalar_into(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_roi_scalar_with_ops_into::<PortableTileOps>(sgp, frame_idx, roi, level, out)
+}
+
+/// Decode only tiles intersecting `roi` strictly on the calling thread into `out` using custom [`TileOps`].
+pub fn decode_roi_scalar_with_ops_into<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    decode_roi_impl_into::<O>(sgp, frame_idx, roi, level, false, out)
+}
+
+fn decode_roi_impl_into<O: TileOps>(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+    use_parallel: bool,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    let header = match SgpHeader::parse(sgp) {
+        Ok(h) => h,
+        Err(err) => {
+            out.clear();
+            return Err(err);
+        }
+    };
+    decode_roi_with_header_into::<O>(sgp, &header, frame_idx, roi, level, use_parallel, out)
 }
 
 struct DecodeCtx<'a> {
@@ -818,6 +1002,45 @@ impl<'a> DecodeCtx<'a> {
         }
     }
 
+    #[cfg(feature = "parallel")]
+    #[allow(clippy::too_many_arguments)]
+    fn copy_tile_into_row_slices(
+        &self,
+        dst_rows: &mut [&mut [f32]],
+        tile_values: &[f32],
+        tile_mask: Option<&[u8]>,
+        tw: usize,
+        tile_lw: usize,
+        tx: usize,
+        local_y0: usize,
+    ) {
+        let tile_lx0 = tx * self.tile_level_size;
+        let copy_lx0 = tile_lx0.max(self.roi.x as usize);
+        let copy_lx1 = (tile_lx0 + tile_lw).min(self.roi_x1);
+        let local_x0 = copy_lx0 - tile_lx0;
+        let copy_w = copy_lx1 - copy_lx0;
+
+        if let Some(mask_bytes) = tile_mask {
+            for (dy, dst_slice) in dst_rows.iter_mut().enumerate() {
+                let ly = local_y0 + dy;
+                let src_row = ly * tile_lw + local_x0;
+                let full_local_y = ly * self.stride;
+                let src_slice = &tile_values[src_row..src_row + copy_w];
+                for dx in 0..copy_w {
+                    let lx = local_x0 + dx;
+                    let bit_idx = full_local_y * tw + lx * self.stride;
+                    let valid = (mask_bytes[bit_idx >> 3] >> (bit_idx & 7)) & 1 != 0;
+                    dst_slice[dx] = if valid { src_slice[dx] } else { self.nd_val };
+                }
+            }
+        } else {
+            for (dy, dst_slice) in dst_rows.iter_mut().enumerate() {
+                let src_row = (local_y0 + dy) * tile_lw + local_x0;
+                dst_slice.copy_from_slice(&tile_values[src_row..src_row + copy_w]);
+            }
+        }
+    }
+
     fn decode_tile_row_sequential<O: TileOps>(
         &self,
         ty: usize,
@@ -850,14 +1073,39 @@ impl<'a> DecodeCtx<'a> {
     }
 }
 
-fn decode_roi_with_header<O: TileOps>(
+fn decode_roi_with_header_into<O: TileOps>(
     sgp: &[u8],
     header: &SgpHeader,
     frame_idx: u32,
     roi: Roi,
     level: DecodeLevel,
     use_parallel: bool,
-) -> Result<DecodedGrid, GridError> {
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
+    let res = decode_roi_with_header_into_inner::<O>(
+        sgp,
+        header,
+        frame_idx,
+        roi,
+        level,
+        use_parallel,
+        out,
+    );
+    if res.is_err() {
+        out.clear();
+    }
+    res
+}
+
+fn decode_roi_with_header_into_inner<O: TileOps>(
+    sgp: &[u8],
+    header: &SgpHeader,
+    frame_idx: u32,
+    roi: Roi,
+    level: DecodeLevel,
+    use_parallel: bool,
+    out: &mut Vec<f32>,
+) -> Result<DecodedGridMeta, GridError> {
     if frame_idx >= header.frame_count {
         return Err(GridError::FrameOutOfBounds {
             frame_idx,
@@ -931,7 +1179,18 @@ fn decode_roi_with_header<O: TileOps>(
     let out_len = out_w
         .checked_mul(out_h)
         .ok_or(GridError::DimensionsOverflow)?;
-    let mut values = vec![0.0f32; out_len];
+
+    // Reuse caller buffer without redundant zero-fill / OS page faults when already sized;
+    // when growing capacity, use `alloc::vec![0.0f32; out_len]` (`__rust_alloc_zeroed` /
+    // lazy `calloc` pages) so parallel tile workers fault large frames across cores instead
+    // of serializing single-thread `memset` page faults.
+    if out.len() >= out_len {
+        out.truncate(out_len);
+    } else if out.capacity() >= out_len {
+        out.resize(out_len, 0.0f32);
+    } else {
+        *out = alloc::vec![0.0f32; out_len];
+    }
 
     let ctx = DecodeCtx {
         header,
@@ -953,10 +1212,10 @@ fn decode_roi_with_header<O: TileOps>(
         nd_val: f32::from_bits(header.nodata_bits),
     };
 
-    // Partition `values` into disjoint horizontal row-bands (one per tile row `ty`).
+    // Partition `out` into disjoint horizontal row-bands (one per tile row `ty`).
     let mut bands: Vec<(usize, usize, usize, &mut [f32])> = Vec::with_capacity(num_tile_rows);
     {
-        let mut rem: &mut [f32] = &mut values;
+        let mut rem: &mut [f32] = out.as_mut_slice();
         for ty in ty0..=ty1 {
             let full_y0 = ty * ts;
             let th = (ctx.full_h - full_y0).min(ts);
@@ -969,7 +1228,9 @@ fn decode_roi_with_header<O: TileOps>(
             rem = rest;
             bands.push((ty, copy_ly0 - tile_ly0, copy_h, band));
         }
-        debug_assert!(rem.is_empty());
+        if !rem.is_empty() {
+            return Err(GridError::CorruptTilePayload("tile band partition mismatch"));
+        }
     }
 
     #[cfg(feature = "parallel")]
@@ -984,54 +1245,62 @@ fn decode_roi_with_header<O: TileOps>(
                 },
             )?;
         } else {
-            // Fewer tile rows than worker threads (e.g. 256-tile grids or wide ROIs):
-            // parallelize across all (ty, tx) tiles so every core stays busy, then scatter
-            // each row's tiles into its disjoint row-band.
-            struct DecodedColTile {
-                tx: usize,
-                tw: usize,
-                tile_lw: usize,
-                vals: Vec<f32>,
-                mask: Option<Vec<u8>>,
+            // Fewer tile rows than worker threads (e.g. t=256 grids or wide ROIs):
+            // partition each row-band into disjoint per-column row slices in parallel
+            // and decode all (ty, tx) tiles directly into `out` with zero `.to_vec()` churn.
+            let mut col_widths: Vec<usize> = Vec::with_capacity(num_tile_cols);
+            for tx in tx0..=tx1 {
+                let full_x0 = tx * ts;
+                let tw = (ctx.full_w - full_x0).min(ts);
+                let tile_lw = tw.div_ceil(stride);
+                let tile_lx0 = tx * tile_level_size;
+                let copy_lx0 = tile_lx0.max(roi.x as usize);
+                let copy_lx1 = (tile_lx0 + tile_lw).min(roi_x1 as usize);
+                col_widths.push(copy_lx1 - copy_lx0);
             }
             bands.into_par_iter().try_for_each(
                 |(ty, local_y0, copy_h, band)| -> Result<(), GridError> {
-                    let cols: Vec<DecodedColTile> = (tx0..=tx1)
+                    let mut col_slices: Vec<Vec<&mut [f32]>> = (0..num_tile_cols)
+                        .map(|_| Vec::with_capacity(copy_h))
+                        .collect();
+                    for row in band.chunks_exact_mut(out_w) {
+                        let mut rem = row;
+                        for (col_idx, &w) in col_widths.iter().enumerate() {
+                            let (piece, rest) = rem.split_at_mut(w);
+                            col_slices[col_idx].push(piece);
+                            rem = rest;
+                        }
+                        if !rem.is_empty() {
+                            return Err(GridError::CorruptTilePayload(
+                                "tile column partition mismatch",
+                            ));
+                        }
+                    }
+                    col_slices
                         .into_par_iter()
-                        .map_init(TileScratch::new, |scratch, tx| {
+                        .enumerate()
+                        .try_for_each_init(TileScratch::new, |scratch, (col_idx, mut dst_rows)| {
+                            let tx = tx0 + col_idx;
                             let (has_mask, tw, _th, tile_lw, tile_lh) =
                                 ctx.decode_tile_chain::<O>(ty, tx, scratch)?;
-                            let vals = scratch
-                                .decoded_values(level_num, tile_lw * tile_lh)
-                                .to_vec();
-                            let mask = if has_mask {
-                                Some(scratch.mask_buf.clone())
+                            let tile_values =
+                                scratch.decoded_values(level_num, tile_lw * tile_lh);
+                            let tile_mask = if has_mask {
+                                Some(scratch.mask_buf.as_slice())
                             } else {
                                 None
                             };
-                            Ok(DecodedColTile {
-                                tx,
+                            ctx.copy_tile_into_row_slices(
+                                &mut dst_rows,
+                                tile_values,
+                                tile_mask,
                                 tw,
                                 tile_lw,
-                                vals,
-                                mask,
-                            })
+                                tx,
+                                local_y0,
+                            );
+                            Ok(())
                         })
-                        .collect::<Result<Vec<_>, GridError>>()?;
-
-                    for col in cols {
-                        ctx.copy_tile_into_band(
-                            band,
-                            &col.vals,
-                            col.mask.as_deref(),
-                            col.tw,
-                            col.tile_lw,
-                            col.tx,
-                            local_y0,
-                            copy_h,
-                        );
-                    }
-                    Ok(())
                 },
             )?;
         }
@@ -1060,7 +1329,7 @@ fn decode_roi_with_header<O: TileOps>(
         header.origin_y_m - f64::from(roi.y) * f64::from(level_cell_y)
     };
 
-    Ok(DecodedGrid {
+    Ok(DecodedGridMeta {
         width: roi.width,
         height: roi.height,
         frame_idx,
@@ -1075,7 +1344,6 @@ fn decode_roi_with_header<O: TileOps>(
         } else {
             None
         },
-        values,
     })
 }
 
