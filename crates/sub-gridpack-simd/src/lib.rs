@@ -2,10 +2,11 @@
 //!
 //! Combines an explicit AVX2 8-lane `vpshufb` rANS decoder ([`Avx2RansDecoder`])
 //! with compact `#[target_feature]` STZ leaf kernels, hardware CRC32C, and
-//! SSE2/SSE4.1, AVX-512, AArch64 NEON, and WASM SIMD128 fallbacks.
+//! SSE2, AArch64 NEON, and WASM SIMD128 STZ fallbacks.
 //!
-//! Compiles cleanly on all targets with portable fallback when the matching
-//! ISA is absent.
+//! rANS decode uses AVX2 on AVX2 hosts, AArch64 NEON wide helpers, and the
+//! portable scalar decoder on SSE4.1 x86-64 and WASM. Compiles cleanly on all
+//! targets with portable fallback when the matching ISA is absent.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 // SIMD intrinsics became safe inside `#[target_feature]` in Rust 1.89. Keep

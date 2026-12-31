@@ -656,9 +656,7 @@ impl RansDecoder for Avx2RansDecoder {
                 }
             };
         }
-        crate::rans_wide::WideRansDecoder::decode_dequant_f32_into_slice(
-            encoded, deq_lut, out, scratch,
-        )
+        crate::rans_wide::decode_f32_dispatch(encoded, deq_lut, out, scratch)
     }
 }
 

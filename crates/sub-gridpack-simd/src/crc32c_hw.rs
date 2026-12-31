@@ -2,31 +2,19 @@
 //!
 //! Paths:
 //! - x86_64 `sse4.2` CRC32 instructions
-//! - x86_64 `pclmulqdq` 128-bit folding for buffers `>= 64` bytes
-//! - x86_64 `vpclmulqdq` + AVX-512VL 256-bit CLMUL of the two fold products
 //! - AArch64 `crc` instructions
 //! - portable slice-by-8 fallback from `sub-gridpack-core`
 //!
-//! CRC seeds are zero-extended (`u32` -> `u64`, and `_mm256_zextsi128_si256` /
-//! `_mm512_zextsi128_si512` on the folding paths).
+//! CRC seeds are zero-extended (`u32` -> `u64`) on the x86_64 SSE4.2 path.
+//! AArch64 multi-byte loads convert with little-endian `from_le_bytes`.
 
 use sub_gridpack_core::crc32c::crc32c_update as crc32c_update_portable;
-
-/// Reflected `x^128 mod P` (low) and `x^64 mod P` (high) for CRC32C PCLMUL fold.
-#[cfg(target_arch = "x86_64")]
-const FOLD_K_LO: u64 = 0xF20C_0DFE;
-#[cfg(target_arch = "x86_64")]
-const FOLD_K_HI: u64 = 0x493C_7D27;
 
 /// Incrementally feed `data` into a raw Castagnoli CRC32C state.
 #[must_use]
 pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if data.len() >= 64 && has_pclmul_sse42() {
-            // SAFETY: runtime PCLMULQDQ + SSE4.2.
-            return unsafe { crc32c_pclmul(crc, data) };
-        }
         if has_sse42() {
             // SAFETY: runtime SSE4.2.
             return unsafe { crc32c_sse42(crc, data) };
@@ -53,11 +41,6 @@ fn has_sse42() -> bool {
     std::arch::is_x86_feature_detected!("sse4.2")
 }
 
-#[cfg(target_arch = "x86_64")]
-fn has_pclmul_sse42() -> bool {
-    has_sse42() && std::arch::is_x86_feature_detected!("pclmulqdq")
-}
-
 #[cfg(target_arch = "aarch64")]
 fn has_crc32() -> bool {
     std::arch::is_aarch64_feature_detected!("crc")
@@ -72,7 +55,8 @@ unsafe fn crc32c_sse42(crc: u32, data: &[u8]) -> u32 {
     let mut i = 0usize;
     let n = data.len();
     while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`.
+        // SAFETY: `i + 8 <= n`. x86_64 is little-endian, so the native load
+        // matches the byte order that `_mm_crc32_u64` consumes.
         let v = unsafe { core::ptr::read_unaligned(data.as_ptr().add(i).cast::<u64>()) };
         c = unsafe { _mm_crc32_u64(c, v) };
         i += 8;
@@ -94,57 +78,6 @@ unsafe fn crc32c_sse42(crc: u32, data: &[u8]) -> u32 {
     c32
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2,pclmulqdq")]
-unsafe fn fold16(state: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
-    use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x, _mm_xor_si128};
-    let k = unsafe { _mm_set_epi64x(FOLD_K_HI as i64, FOLD_K_LO as i64) };
-    let lo = unsafe { _mm_clmulepi64_si128::<0x00>(state, k) };
-    let hi = unsafe { _mm_clmulepi64_si128::<0x11>(state, k) };
-    unsafe { _mm_xor_si128(lo, hi) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2,pclmulqdq")]
-unsafe fn reduce16_and_tail(state: core::arch::x86_64::__m128i, tail: &[u8]) -> u32 {
-    use core::arch::x86_64::{__m128i, _mm_storeu_si128};
-    let mut folded = [0u8; 16];
-    unsafe { _mm_storeu_si128(folded.as_mut_ptr().cast::<__m128i>(), state) };
-    let mut out = unsafe { crc32c_sse42(0, &folded) };
-    if !tail.is_empty() {
-        out = unsafe { crc32c_sse42(out, tail) };
-    }
-    out
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2,pclmulqdq")]
-unsafe fn crc32c_pclmul(crc: u32, data: &[u8]) -> u32 {
-    use core::arch::x86_64::{__m128i, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_xor_si128};
-
-    let n16 = data.len() / 16;
-    if n16 == 0 {
-        return unsafe { crc32c_sse42(crc, data) };
-    }
-
-    // SAFETY: at least 16 bytes. Seed is zero-extended into the low 32 bits.
-    let mut state = unsafe {
-        let first = _mm_loadu_si128(data.as_ptr().cast::<__m128i>());
-        let seed = _mm_cvtsi32_si128(crc as i32);
-        _mm_xor_si128(first, seed)
-    };
-
-    for i in 1..n16 {
-        // SAFETY: `i < n16` so 16 bytes remain at offset `i*16`.
-        state = unsafe {
-            let folded = fold16(state);
-            let next = _mm_loadu_si128(data.as_ptr().add(i * 16).cast::<__m128i>());
-            _mm_xor_si128(next, folded)
-        };
-    }
-    unsafe { reduce16_and_tail(state, &data[n16 * 16..]) }
-}
-
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
 unsafe fn crc32c_aarch64(crc: u32, data: &[u8]) -> u32 {
@@ -154,17 +87,23 @@ unsafe fn crc32c_aarch64(crc: u32, data: &[u8]) -> u32 {
     let mut i = 0usize;
     let n = data.len();
     while i + 8 <= n {
-        let v = unsafe { core::ptr::read_unaligned(data.as_ptr().add(i).cast::<u64>()) };
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&data[i..i + 8]);
+        let v = u64::from_le_bytes(bytes);
         c = unsafe { __crc32cd(c, v) };
         i += 8;
     }
     if i + 4 <= n {
-        let v = unsafe { core::ptr::read_unaligned(data.as_ptr().add(i).cast::<u32>()) };
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&data[i..i + 4]);
+        let v = u32::from_le_bytes(bytes);
         c = unsafe { __crc32cw(c, v) };
         i += 4;
     }
     if i + 2 <= n {
-        let v = unsafe { core::ptr::read_unaligned(data.as_ptr().add(i).cast::<u16>()) };
+        let mut bytes = [0u8; 2];
+        bytes.copy_from_slice(&data[i..i + 2]);
+        let v = u16::from_le_bytes(bytes);
         c = unsafe { __crc32ch(c, v) };
         i += 2;
     }
