@@ -1,16 +1,27 @@
 //! Runtime-dispatched SIMD kernels for SubGridPack (`SGP1`).
 //!
 //! Combines an explicit AVX2 8-lane `vpshufb` rANS decoder ([`Avx2RansDecoder`])
-//! with compact `#[target_feature(enable = "avx2,fma,bmi1,bmi2")]` STZ leaf
-//! kernels ([`Avx2StzKernels`], [`Avx2TileOps`]), eliminating whole-pipeline L1i
-//! code bloat while never enabling `avx512f`.
+//! with compact `#[target_feature]` STZ leaf kernels, hardware CRC32C, and
+//! SSE2/SSE4.1, AVX-512, AArch64 NEON, and WASM SIMD128 fallbacks.
 //!
-//! Compiles cleanly on all targets with portable fallback on non-`x86_64` or
-//! CPUs without `avx2 + fma + bmi1 + bmi2`.
+//! Compiles cleanly on all targets with portable fallback when the matching
+//! ISA is absent.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+// SIMD intrinsics became safe inside `#[target_feature]` in Rust 1.89. Keep
+// `unsafe` blocks so the crate still builds on MSRV 1.87.
+#![allow(unused_unsafe)]
+#![allow(clippy::incompatible_msrv)]
 
 pub mod avx2_rans;
+pub mod crc32c_hw;
+pub mod rans_wide;
+pub mod stz_simd;
 
 pub use avx2_rans::Avx2RansDecoder;
+pub use crc32c_hw::{crc32c, crc32c_update};
+pub use rans_wide::WideRansDecoder;
+pub use stz_simd::{cubic_interior, quantize_iframe_fast};
 
 use sub_gridpack_core::dispatch::{
     decode_frame_scalar_with_ops, decode_frame_scalar_with_ops_into, decode_frame_with_ops,
@@ -27,7 +38,10 @@ use sub_gridpack_core::dispatch::{
     encode_refine_lossy_iframe_inline, encode_refine_lossy_pframe_compact_inline,
     reconstruct_pframe_from_delta_inline,
 };
-use sub_gridpack_core::{DecodeLevel, DecodedGrid, ErrorBound, GridError, GridSpec, Roi};
+use sub_gridpack_core::{
+    decode_roi3d_into_with_rans, decode_volume_into_with_rans, DecodeLevel, DecodedGrid,
+    DecodedVolume, DecodedVolumeMeta, ErrorBound, GridError, GridSpec, Roi, Roi3D,
+};
 
 /// Returns `true` when the running CPU supports `avx2`, `fma`, `bmi1`, and `bmi2`.
 #[inline]
@@ -53,7 +67,30 @@ pub fn active_isa_name() -> &'static str {
     if has_avx2_fma_bmi2() {
         "x86_64-avx2-fma-bmi2"
     } else {
-        "portable"
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                return "x86_64-sse4.1";
+            }
+            if std::arch::is_x86_feature_detected!("sse2") {
+                return "x86_64-sse2";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            "aarch64-neon"
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            "wasm32-simd128"
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            "portable"
+        }
     }
 }
 
@@ -734,6 +771,50 @@ pub fn decode_roi_scalar_into(
     decode_roi_scalar_with_ops_into::<PortableTileOps>(data, frame_idx, roi, level, out)
 }
 
+/// Runtime-dispatched full 3D volume decoder using the active rANS backend.
+pub fn decode_volume(
+    data: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+) -> Result<DecodedVolume, GridError> {
+    let mut values = Vec::new();
+    let meta = decode_volume_into(data, frame_idx, level, &mut values)?;
+    Ok(meta.into_volume(values))
+}
+
+/// Runtime-dispatched full 3D volume decoder reusing caller buffer `out`.
+pub fn decode_volume_into(
+    data: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedVolumeMeta, GridError> {
+    decode_volume_into_with_rans::<Avx2RansDecoder>(data, frame_idx, level, out)
+}
+
+/// Runtime-dispatched 3D ROI decoder using the active rANS backend.
+pub fn decode_roi3d(
+    data: &[u8],
+    frame_idx: u32,
+    roi: Roi3D,
+    level: DecodeLevel,
+) -> Result<DecodedVolume, GridError> {
+    let mut values = Vec::new();
+    let meta = decode_roi3d_into(data, frame_idx, roi, level, &mut values)?;
+    Ok(meta.into_volume(values))
+}
+
+/// Runtime-dispatched 3D ROI decoder reusing caller buffer `out`.
+pub fn decode_roi3d_into(
+    data: &[u8],
+    frame_idx: u32,
+    roi: Roi3D,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedVolumeMeta, GridError> {
+    decode_roi3d_into_with_rans::<Avx2RansDecoder>(data, frame_idx, roi, level, out)
+}
+
 /// Runtime-dispatched Recoil rANS decoder (`u8` output into caller slice).
 pub fn decode_rans_into_slice(
     encoded: &[u8],
@@ -874,7 +955,7 @@ mod tests {
         if has_avx2_fma_bmi2() {
             assert_eq!(active_isa_name(), "x86_64-avx2-fma-bmi2");
         } else {
-            assert_eq!(active_isa_name(), "portable");
+            assert!(!active_isa_name().is_empty());
         }
     }
 

@@ -21,9 +21,12 @@ use alloc::vec::Vec;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::bitmask::{decode_bitmask_into, encode_bitmask_with_scratch, extract_nodata_mask_into};
+use crate::bitmask::{
+    decode_bitmask_into_with_rans, encode_bitmask_with_scratch, extract_nodata_mask_into,
+};
 use crate::codec::{compute_rel_error_bound, DecodeLevel, DecodedGrid, ErrorBound};
 use crate::crc32c::{crc32c, crc32c_update};
+use crate::dispatch::{RansDecoder, ScalarRansDecoder};
 use crate::error::GridError;
 use crate::format::{
     parse_frame_directory_at, read_u32_le, read_u64_le, FrameDirEntry, SgpHeader,
@@ -32,7 +35,7 @@ use crate::format::{
     FRAME_DIR_ENTRY_LEN, FRAME_KIND_DELTA_PREV, FRAME_KIND_KEYFRAME, HEADER_LEN, MAX_BRICK_SHIFT,
     MAX_FRAMES, MIN_BRICK_SHIFT, VERSION_VOLUMETRIC, VOL3D_EXT_LEN,
 };
-use crate::rans::{decode_rans_into_slice, encode_rans_with_scratch, RansEncScratch, RansScratch};
+use crate::rans::{encode_rans_with_scratch, RansEncScratch, RansScratch};
 use crate::stz::{abs_f32, encode_finite_nodata_bits};
 
 /// Fixed byte size of one 3D brick index entry (`brick_offset: u64`, 3x `u32` lens, `brick_crc32: u32`).
@@ -1264,7 +1267,7 @@ struct DecodedQuant3D {
 }
 
 impl DecodedQuant3D {
-    fn parse(
+    fn parse<R: RansDecoder>(
         data: &[u8],
         cursor: &mut usize,
         flags: u8,
@@ -1281,7 +1284,7 @@ impl DecodedQuant3D {
             let sym_len = read_u32_checked(data, cursor)? as usize;
             let sym_slice = read_slice_checked(data, cursor, sym_len)?;
             syms.resize(expected_syms, 0);
-            decode_rans_into_slice(sym_slice, &mut syms, rans_dec)?;
+            R::decode_u8_into_slice(sym_slice, &mut syms, rans_dec)?;
         }
 
         if (flags & SUB_HAS_EXT_Q) != 0 {
@@ -1307,8 +1310,8 @@ impl DecodedQuant3D {
                     let hi_slice = read_slice_checked(data, cursor, hi_len)?;
                     let mut lo = vec![0u8; cnt];
                     let mut hi = vec![0u8; cnt];
-                    decode_rans_into_slice(lo_slice, &mut lo, rans_dec)?;
-                    decode_rans_into_slice(hi_slice, &mut hi, rans_dec)?;
+                    R::decode_u8_into_slice(lo_slice, &mut lo, rans_dec)?;
+                    R::decode_u8_into_slice(hi_slice, &mut hi, rans_dec)?;
                     ext_q.reserve(cnt);
                     for i in 0..cnt {
                         let zz = u16::from_le_bytes([lo[i], hi[i]]);
@@ -1424,7 +1427,7 @@ fn encode_xor_planes(
     Ok(())
 }
 
-fn decode_xor_planes(
+fn decode_xor_planes<R: RansDecoder>(
     data: &[u8],
     cursor: &mut usize,
     count: usize,
@@ -1438,7 +1441,7 @@ fn decode_xor_planes(
         let len = read_u32_checked(data, cursor)? as usize;
         let slice = read_slice_checked(data, cursor, len)?;
         if count > 0 {
-            decode_rans_into_slice(slice, dst, rans_dec)?;
+            R::decode_u8_into_slice(slice, dst, rans_dec)?;
         }
     }
     let mut out = Vec::with_capacity(count);
@@ -1876,7 +1879,7 @@ struct DecodedBrickItem {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_brick_level(
+fn decode_brick_level<R: RansDecoder>(
     l1_slice: &[u8],
     l2_slice: &[u8],
     l3_slice: &[u8],
@@ -1888,8 +1891,8 @@ fn decode_brick_level(
     l1_coarse_mult: f32,
     periodic: bool,
     target_level: u8,
+    rans_dec: &mut RansScratch,
 ) -> Result<DecodedBrickLevel, GridError> {
-    let mut rans_dec = RansScratch::new();
     let total = dims.bw * dims.bh * dims.bd;
     let l1_len = dims.l1_w * dims.l1_h * dims.l1_d;
     let l2_len = dims.l2_w * dims.l2_h * dims.l2_d;
@@ -1901,7 +1904,7 @@ fn decode_brick_level(
         let mlen = read_u32_checked(l1_slice, &mut cur1)? as usize;
         let mslice = read_slice_checked(l1_slice, &mut cur1, mlen)?;
         let mut mask = Vec::new();
-        decode_bitmask_into(mslice, total, &mut rans_dec, &mut mask)?;
+        decode_bitmask_into_with_rans::<R>(mslice, total, rans_dec, &mut mask)?;
         Some(mask)
     } else {
         None
@@ -1921,7 +1924,7 @@ fn decode_brick_level(
     };
 
     if is_lossless {
-        let l1_xors = decode_xor_planes(l1_slice, &mut cur1, l1_len, &mut rans_dec)?;
+        let l1_xors = decode_xor_planes::<R>(l1_slice, &mut cur1, l1_len, rans_dec)?;
         if cur1 != l1_slice.len() {
             return Err(GridError::CorruptTilePayload(
                 "trailing bytes in lossless 3D L1",
@@ -1963,7 +1966,7 @@ fn decode_brick_level(
         let pm2 = read_u8_checked(l2_slice, &mut cur2)?;
         let pred_id2 = pm2 & 0x03;
         let freeze2 = (pm2 >> 2) & 0x07;
-        let l2_xors = decode_xor_planes(l2_slice, &mut cur2, l2_len - l1_len, &mut rans_dec)?;
+        let l2_xors = decode_xor_planes::<R>(l2_slice, &mut cur2, l2_len - l1_len, rans_dec)?;
         if cur2 != l2_slice.len() {
             return Err(GridError::CorruptTilePayload(
                 "trailing bytes in lossless 3D L2",
@@ -2026,7 +2029,7 @@ fn decode_brick_level(
         let pm3 = read_u8_checked(l3_slice, &mut cur3)?;
         let pred_id3 = pm3 & 0x03;
         let freeze3 = (pm3 >> 2) & 0x07;
-        let l3_xors = decode_xor_planes(l3_slice, &mut cur3, total - l2_len, &mut rans_dec)?;
+        let l3_xors = decode_xor_planes::<R>(l3_slice, &mut cur3, total - l2_len, rans_dec)?;
         if cur3 != l3_slice.len() {
             return Err(GridError::CorruptTilePayload(
                 "trailing bytes in lossless 3D L3",
@@ -2087,7 +2090,7 @@ fn decode_brick_level(
     let step_l2 = scale_eb_down(effective_eb, 0.75) * STEP_MULT_L2;
     let step_l3 = effective_eb * STEP_MULT_L3;
 
-    let mut q1 = DecodedQuant3D::parse(l1_slice, &mut cur1, f1, l1_len, true, &mut rans_dec)?;
+    let mut q1 = DecodedQuant3D::parse::<R>(l1_slice, &mut cur1, f1, l1_len, true, rans_dec)?;
     let mut l1c_delta = vec![0.0f32; l1_len];
     let mut l1c_recon = vec![0.0f32; l1_len];
     for z in 0..dims.l1_d {
@@ -2116,7 +2119,7 @@ fn decode_brick_level(
     let pm2 = read_u8_checked(l2_slice, &mut cur2)?;
     let pred_id2 = pm2 & 0x03;
     let freeze2 = (pm2 >> 2) & 0x07;
-    let mut q2 = DecodedQuant3D::parse(l2_slice, &mut cur2, f2, l2_len, true, &mut rans_dec)?;
+    let mut q2 = DecodedQuant3D::parse::<R>(l2_slice, &mut cur2, f2, l2_len, true, rans_dec)?;
     let mut l2_delta = vec![0.0f32; l2_len];
     let mut l2_recon = vec![0.0f32; l2_len];
     for z in 0..dims.l1_d {
@@ -2177,7 +2180,7 @@ fn decode_brick_level(
     let pred_id3 = pm3 & 0x03;
     let freeze3 = (pm3 >> 2) & 0x07;
     let mut q3 =
-        DecodedQuant3D::parse(l3_slice, &mut cur3, f3, total - l2_len, true, &mut rans_dec)?;
+        DecodedQuant3D::parse::<R>(l3_slice, &mut cur3, f3, total - l2_len, true, rans_dec)?;
     let mut l3_delta = vec![0.0f32; total];
     let mut l3_recon = vec![0.0f32; total];
     for z in 0..dims.l2_d {
@@ -2735,7 +2738,7 @@ pub fn decode_volume_into(
         }
     };
     let (lw, lh, ld) = ext.level_dimensions(&header, level);
-    decode_roi3d_impl_into(
+    decode_roi3d_impl_into::<ScalarRansDecoder>(
         sgp,
         &header,
         &ext,
@@ -2769,7 +2772,7 @@ pub fn decode_volume_scalar_into(
         }
     };
     let (lw, lh, ld) = ext.level_dimensions(&header, level);
-    decode_roi3d_impl_into(
+    decode_roi3d_impl_into::<ScalarRansDecoder>(
         sgp,
         &header,
         &ext,
@@ -2827,7 +2830,7 @@ pub fn decode_roi3d_into(
             return Err(e);
         }
     };
-    decode_roi3d_impl_into(
+    decode_roi3d_impl_into::<ScalarRansDecoder>(
         sgp,
         &header,
         &ext,
@@ -2854,7 +2857,70 @@ pub fn decode_roi3d_scalar_into(
             return Err(e);
         }
     };
-    decode_roi3d_impl_into(sgp, &header, &ext, frame_idx, roi, level, false, out)
+    decode_roi3d_impl_into::<ScalarRansDecoder>(
+        sgp, &header, &ext, frame_idx, roi, level, false, out,
+    )
+}
+
+/// Decode a full 3D volume with a custom [`RansDecoder`] backend.
+pub fn decode_volume_into_with_rans<R: RansDecoder>(
+    sgp: &[u8],
+    frame_idx: u32,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedVolumeMeta, GridError> {
+    let (header, ext) = match read_volume_header(sgp) {
+        Ok(pair) => pair,
+        Err(e) => {
+            out.clear();
+            return Err(e);
+        }
+    };
+    let (lw, lh, ld) = ext.level_dimensions(&header, level);
+    decode_roi3d_impl_into::<R>(
+        sgp,
+        &header,
+        &ext,
+        frame_idx,
+        Roi3D {
+            x: 0,
+            y: 0,
+            z: 0,
+            width: lw,
+            height: lh,
+            depth: ld,
+        },
+        level,
+        cfg!(feature = "parallel"),
+        out,
+    )
+}
+
+/// Decode a 3D ROI with a custom [`RansDecoder`] backend.
+pub fn decode_roi3d_into_with_rans<R: RansDecoder>(
+    sgp: &[u8],
+    frame_idx: u32,
+    roi: Roi3D,
+    level: DecodeLevel,
+    out: &mut Vec<f32>,
+) -> Result<DecodedVolumeMeta, GridError> {
+    let (header, ext) = match read_volume_header(sgp) {
+        Ok(pair) => pair,
+        Err(e) => {
+            out.clear();
+            return Err(e);
+        }
+    };
+    decode_roi3d_impl_into::<R>(
+        sgp,
+        &header,
+        &ext,
+        frame_idx,
+        roi,
+        level,
+        cfg!(feature = "parallel"),
+        out,
+    )
 }
 
 /// Decode a single 2D orthogonal slice (`XY`, `XZ`, or `YZ`) touching only intersecting bricks.
@@ -2933,7 +2999,7 @@ pub fn decode_slice(
         }
     };
     let mut values = Vec::new();
-    let _meta = decode_roi3d_impl_into(
+    let _meta = decode_roi3d_impl_into::<ScalarRansDecoder>(
         sgp,
         &header,
         &ext,
@@ -2959,7 +3025,7 @@ pub fn decode_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_roi3d_impl_into(
+fn decode_roi3d_impl_into<R: RansDecoder>(
     sgp: &[u8],
     header: &SgpHeader,
     ext: &Vol3DHeaderExt,
@@ -2969,7 +3035,7 @@ fn decode_roi3d_impl_into(
     use_parallel: bool,
     out: &mut Vec<f32>,
 ) -> Result<DecodedVolumeMeta, GridError> {
-    let res = decode_roi3d_inner(sgp, header, ext, frame_idx, roi, level, use_parallel, out);
+    let res = decode_roi3d_inner::<R>(sgp, header, ext, frame_idx, roi, level, use_parallel, out);
     if res.is_err() {
         out.clear();
     }
@@ -2977,7 +3043,7 @@ fn decode_roi3d_impl_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_roi3d_inner(
+fn decode_roi3d_inner<R: RansDecoder>(
     sgp: &[u8],
     header: &SgpHeader,
     ext: &Vol3DHeaderExt,
@@ -3070,6 +3136,7 @@ fn decode_roi3d_inner(
             let mut last_vals = Vec::new();
             let mut last_mask = None;
             let last_step = chain.len() - 1;
+            let mut rans_dec = RansScratch::new();
             for (step, (bytes, layout)) in chain.iter().enumerate() {
                 let e = layout.entries[bi];
                 let l1_s = e.brick_offset as usize;
@@ -3088,7 +3155,7 @@ fn decode_roi3d_inner(
                     return Err(GridError::CorruptTilePayload("3D brick CRC-32C mismatch"));
                 }
 
-                let dec = decode_brick_level(
+                let dec = decode_brick_level::<R>(
                     l1_slice,
                     l2_slice,
                     l3_slice,
@@ -3100,6 +3167,7 @@ fn decode_roi3d_inner(
                     ext.l1_coarse_mult,
                     periodic,
                     if step < last_step { 3 } else { level_num },
+                    &mut rans_dec,
                 )?;
                 if step < last_step {
                     prev_state = Some(BrickReconState {

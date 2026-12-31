@@ -4,11 +4,11 @@
 use std::fs;
 
 use sub_gridpack_core::{
-    compute_rel_error_bound, decode_roi3d, decode_slice, decode_volume, encode_volume_series,
-    inspect_volume_frame_levels, read_volume_header, AxisUnitKind, BrickConfig3D, DecodeLevel,
-    ErrorBound, Roi3D, SliceAxis, Vol3DOptions, VolumeSpec, DEFAULT_L1_COARSE_MULT,
-    DEFAULT_NODATA_BITS, FLAG_HAS_NODATA,
+    compute_rel_error_bound, decode_slice, encode_volume_series, inspect_volume_frame_levels,
+    read_volume_header, AxisUnitKind, BrickConfig3D, DecodeLevel, ErrorBound, Roi3D, SliceAxis,
+    Vol3DOptions, VolumeSpec, DEFAULT_L1_COARSE_MULT, DEFAULT_NODATA_BITS, FLAG_HAS_NODATA,
 };
+use sub_gridpack_simd::{decode_roi3d, decode_volume};
 
 use crate::inspect::error_mode_name;
 use crate::{

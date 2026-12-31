@@ -20,7 +20,7 @@ use sub_gridpack_core::dispatch::{
     parse_rans_header, split_sym_offset, ParsedRansHeader, LANES, PROB_BITS_10, PROB_BITS_12,
     RANS_L,
 };
-use sub_gridpack_core::dispatch::{RansDecoder, RansError, RansScratch, ScalarRansDecoder};
+use sub_gridpack_core::dispatch::{RansDecoder, RansError, RansScratch};
 
 #[cfg(target_arch = "x86_64")]
 use crate::has_avx2_fma_bmi2;
@@ -603,7 +603,7 @@ impl RansDecoder for Avx2RansDecoder {
                 ),
             };
         }
-        ScalarRansDecoder::decode_u8_into_slice(encoded, out, scratch)
+        crate::rans_wide::decode_u8_dispatch(encoded, out, scratch)
     }
 
     #[inline]
@@ -656,7 +656,9 @@ impl RansDecoder for Avx2RansDecoder {
                 }
             };
         }
-        ScalarRansDecoder::decode_dequant_f32_into_slice(encoded, deq_lut, out, scratch)
+        crate::rans_wide::WideRansDecoder::decode_dequant_f32_into_slice(
+            encoded, deq_lut, out, scratch,
+        )
     }
 }
 
@@ -666,9 +668,9 @@ mod table_tests {
 
     #[test]
     fn shuffle_and_advance_tables_satisfy_bounds_and_order() {
-        for mask in 0usize..16 {
+        for (mask, &adv) in ADVANCE_LUT_4.iter().enumerate() {
             let expected_adv = (mask.count_ones() as u8) * 2;
-            assert_eq!(ADVANCE_LUT_4[mask], expected_adv);
+            assert_eq!(adv, expected_adv);
             assert!(expected_adv <= 8);
 
             let row = SHUF_LUT_4.0[mask];

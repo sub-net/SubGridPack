@@ -331,6 +331,9 @@ fn cli_measure_quick_succeeds() {
     let out = run_ok(&["measure", "--quick"]);
     assert!(
         out.contains("isa_dispatch: x86_64-avx2-fma-bmi2")
+            || out.contains("isa_dispatch: x86_64-sse4.1")
+            || out.contains("isa_dispatch: x86_64-sse2")
+            || out.contains("isa_dispatch: aarch64-neon")
             || out.contains("isa_dispatch: portable"),
         "expected isa_dispatch line in measure output:\n{out}"
     );

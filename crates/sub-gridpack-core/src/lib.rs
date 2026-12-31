@@ -50,9 +50,10 @@ pub use format::{
 };
 pub use rans::RansError;
 pub use vol3d::{
-    decode_roi3d, decode_roi3d_into, decode_roi3d_scalar, decode_roi3d_scalar_into, decode_slice,
-    decode_volume, decode_volume_into, decode_volume_scalar, decode_volume_scalar_into,
-    encode_volume, encode_volume_scalar, encode_volume_series, encode_volume_series_scalar,
+    decode_roi3d, decode_roi3d_into, decode_roi3d_into_with_rans, decode_roi3d_scalar,
+    decode_roi3d_scalar_into, decode_slice, decode_volume, decode_volume_into,
+    decode_volume_into_with_rans, decode_volume_scalar, decode_volume_scalar_into, encode_volume,
+    encode_volume_scalar, encode_volume_series, encode_volume_series_scalar,
     inspect_volume_frame_levels, read_volume_header, AxisUnitKind, BrickConfig3D, BrickIndexEntry,
     DecodedVolume, DecodedVolumeMeta, Roi3D, SliceAxis, Vol3DFrameLevelSummary, Vol3DHeaderExt,
     Vol3DOptions, VolumeSpec, BRICK_INDEX_ENTRY_LEN, DEFAULT_L1_COARSE_MULT, MAX_BRICKS_PER_FRAME,
