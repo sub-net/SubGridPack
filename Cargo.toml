@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.87"
 license-file = "LICENSE"
@@ -19,3 +19,12 @@ authors = ["Sub-Net e.U. <info@sub-net.at>", "SubGridPack contributors"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+panic = "unwind"
+
+# CLI-only PGO profile: fat LTO + panic=abort. Do not use for `sub-gridpack-ffi`,
+# which relies on `std::panic::catch_unwind` across C99 FFI boundaries.
+[profile.release-pgo]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
