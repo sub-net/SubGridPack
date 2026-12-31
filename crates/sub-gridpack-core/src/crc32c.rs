@@ -38,10 +38,11 @@ static TABLES: [[u32; 256]; 4] = {
     tables
 };
 
-/// Compute the standard Castagnoli CRC32C checksum of `data`.
+/// Incrementally feed `data` into an in-progress raw Castagnoli CRC32C state.
+///
+/// Pass `0xFFFF_FFFF` initially and bitwise-invert (`!state`) when finished.
 #[must_use]
-pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     let mut chunks = data.chunks_exact(4);
     for chunk in chunks.by_ref() {
         let word = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -53,7 +54,13 @@ pub fn crc32c(data: &[u8]) -> u32 {
     for &b in chunks.remainder() {
         crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
-    !crc
+    crc
+}
+
+/// Compute the standard Castagnoli CRC32C checksum of `data`.
+#[must_use]
+pub fn crc32c(data: &[u8]) -> u32 {
+    !crc32c_update(0xFFFF_FFFFu32, data)
 }
 
 #[cfg(test)]
@@ -99,7 +106,11 @@ mod tests {
             *slot = ((i * 37 + 11) & 0xFF) as u8;
         }
         for len in 0..=buf.len() {
-            assert_eq!(crc32c(&buf[..len]), crc32c_bitwise(&buf[..len]), "len={len}");
+            assert_eq!(
+                crc32c(&buf[..len]),
+                crc32c_bitwise(&buf[..len]),
+                "len={len}"
+            );
         }
 
         // Single-bit flip in a 60-byte header must alter the checksum.

@@ -81,13 +81,19 @@ impl fmt::Display for GridError {
             Self::InvalidCellSize => write!(f, "invalid cell size or origin"),
             Self::InvalidFlags(fl) => write!(f, "invalid header flags: 0x{fl:02x}"),
             Self::InputLengthMismatch { expected, actual } => {
-                write!(f, "input length mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "input length mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::NonFiniteInput => write!(f, "non-finite sample without NoData sentinel"),
             Self::FrameOutOfBounds {
                 frame_idx,
                 frame_count,
-            } => write!(f, "frame {frame_idx} out of bounds (frame_count={frame_count})"),
+            } => write!(
+                f,
+                "frame {frame_idx} out of bounds (frame_count={frame_count})"
+            ),
             Self::InvalidRoi => write!(f, "invalid region of interest"),
             Self::InvalidFrameDirectory => write!(f, "invalid frame directory"),
             Self::InvalidTileTable => write!(f, "invalid tile index table"),

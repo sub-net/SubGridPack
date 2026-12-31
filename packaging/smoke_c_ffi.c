@@ -265,6 +265,100 @@ cleanup:
     return ok ? 0 : 1;
 }
 
+static int run_vol3d_case(void) {
+    const uint32_t w = 32u, h = 32u, d = 16u;
+    const size_t total = (size_t)w * (size_t)h * (size_t)d;
+    float *input = (float *)malloc(total * sizeof(float));
+    uint8_t *sgp = NULL;
+    size_t sgp_len = 0;
+    float *vol = NULL;
+    float *roi_into = NULL;
+    float *slice_xy = NULL;
+    uint32_t dw = 0, dh = 0, dd = 0, sw = 0, sh = 0;
+    SubGridPackVolumeSpec spec;
+    SubGridPackVol3DHeaderInfo info;
+    SubGridPackRoi3D roi;
+    size_t i;
+    int32_t rc;
+    int ok = 0;
+
+    if (!input) {
+        return 1;
+    }
+    for (i = 0; i < total; ++i) {
+        uint32_t x = (uint32_t)(i % w);
+        uint32_t y = (uint32_t)((i / w) % h);
+        uint32_t z = (uint32_t)(i / ((size_t)w * h));
+        input[i] = 100.0f + 10.0f * (float)sin((double)x * 0.2) + (float)y * 0.5f + (float)z * 1.25f;
+    }
+    memset(&spec, 0, sizeof(spec));
+    spec.width = w;
+    spec.height = h;
+    spec.depth = d;
+    spec.cell_size_x_m = 1.0f;
+    spec.cell_size_y_m = 1.0f;
+    spec.cell_size_z_m = 0.5f;
+    spec.axis_unit_kind = SUB_GRIDPACK_AXIS_METERS;
+
+    rc = sub_gridpack_encode_vol3d_f32(
+        &spec, input, total, SUB_GRIDPACK_MODE_ABS, 1e-3f, 32u, 16u,
+        SUB_GRIDPACK_VOL_FLAG_HPEZ_AUTOTUNE | SUB_GRIDPACK_VOL_FLAG_BIAS_NEUTRAL_QUANT,
+        &sgp, &sgp_len
+    );
+    if (rc != SUB_GRIDPACK_OK || !sgp || sgp_len < 96u) {
+        fprintf(stderr, "smoke: vol3d encode failed (%d): %s\n", rc, sub_gridpack_error());
+        goto cleanup;
+    }
+    memset(&info, 0, sizeof(info));
+    rc = sub_gridpack_vol3d_header_info(sgp, sgp_len, &info);
+    if (rc != SUB_GRIDPACK_OK || info.base.version != 5u || info.depth != d || info.brick_z != 16u) {
+        fprintf(stderr, "smoke: vol3d header mismatch\n");
+        goto cleanup;
+    }
+    rc = sub_gridpack_decode_vol3d_f32(sgp, sgp_len, 0u, SUB_GRIDPACK_LEVEL_L3, &vol, &dw, &dh, &dd);
+    if (rc != SUB_GRIDPACK_OK || dw != w || dh != h || dd != d) {
+        fprintf(stderr, "smoke: vol3d decode failed: %s\n", sub_gridpack_error());
+        goto cleanup;
+    }
+    for (i = 0; i < total; ++i) {
+        if (fabsf(input[i] - vol[i]) > 1e-3f) {
+            fprintf(stderr, "smoke: vol3d error bound exceeded at %zu\n", i);
+            goto cleanup;
+        }
+    }
+    roi.x = 4u; roi.y = 5u; roi.z = 3u; roi.width = 8u; roi.height = 8u; roi.depth = 6u;
+    roi_into = (float *)malloc((size_t)8u * 8u * 6u * sizeof(float));
+    if (!roi_into) {
+        goto cleanup;
+    }
+    rc = sub_gridpack_decode_roi3d_f32_into(
+        sgp, sgp_len, 0u, &roi, SUB_GRIDPACK_LEVEL_L3, roi_into, 8u * 8u * 6u, &dw, &dh, &dd
+    );
+    if (rc != SUB_GRIDPACK_OK || dw != 8u || dh != 8u || dd != 6u) {
+        fprintf(stderr, "smoke: roi3d_into failed: %s\n", sub_gridpack_error());
+        goto cleanup;
+    }
+    rc = sub_gridpack_decode_slice_f32(sgp, sgp_len, 0u, SUB_GRIDPACK_SLICE_XY, 7u, SUB_GRIDPACK_LEVEL_L3, &slice_xy, &sw, &sh);
+    if (rc != SUB_GRIDPACK_OK || sw != w || sh != h) {
+        fprintf(stderr, "smoke: slice failed: %s\n", sub_gridpack_error());
+        goto cleanup;
+    }
+    if (f32_to_bits(slice_xy[0]) != f32_to_bits(vol[(size_t)7u * w * h])) {
+        fprintf(stderr, "smoke: slice mismatch vs full volume\n");
+        goto cleanup;
+    }
+    printf("vol3d 32x32x16: encoded %zu bytes (%.2fx)\n", sgp_len, (double)(total * sizeof(float)) / (double)sgp_len);
+    ok = 1;
+
+cleanup:
+    sub_gridpack_free(slice_xy);
+    free(roi_into);
+    sub_gridpack_free(vol);
+    sub_gridpack_free(sgp);
+    free(input);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     const char *ver = sub_gridpack_version();
     uint8_t *buf = NULL;
@@ -304,6 +398,9 @@ int main(void) {
         return 1;
     }
     if (run_orientation_case(1u) != 0) {
+        return 1;
+    }
+    if (run_vol3d_case() != 0) {
         return 1;
     }
 

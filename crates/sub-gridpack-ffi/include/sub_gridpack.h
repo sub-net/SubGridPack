@@ -42,6 +42,23 @@ extern "C" {
 #define SUB_GRIDPACK_FLAG_ORIGIN_BOTTOM_LEFT (1u << 1)
 #define SUB_GRIDPACK_FLAG_TIME_SERIES (1u << 2)
 #define SUB_GRIDPACK_FLAG_LOSSLESS (1u << 3)
+#define SUB_GRIDPACK_FLAG_VOLUMETRIC_3D (1u << 4)
+
+/* Volumetric 3D extension flags (vol_flags byte in Vol3DHeaderExt). */
+#define SUB_GRIDPACK_VOL_FLAG_HPEZ_AUTOTUNE (1u << 0)
+#define SUB_GRIDPACK_VOL_FLAG_BIAS_NEUTRAL_QUANT (1u << 1)
+#define SUB_GRIDPACK_VOL_FLAG_ORIGIN_Z_REVERSED (1u << 2)
+#define SUB_GRIDPACK_VOL_FLAG_PERIODIC_XYZ (1u << 3)
+
+/* Axis unit tags for 3D volumetric grids. */
+#define SUB_GRIDPACK_AXIS_METERS 0u
+#define SUB_GRIDPACK_AXIS_RECIPROCAL_METER 1u
+#define SUB_GRIDPACK_AXIS_DIMENSIONLESS 2u
+
+/* Orthogonal 2D slice axes for 3D volumetric containers. */
+#define SUB_GRIDPACK_SLICE_XY 0u
+#define SUB_GRIDPACK_SLICE_XZ 1u
+#define SUB_GRIDPACK_SLICE_YZ 2u
 
 /**
  * Spatial metadata describing a 2D row-major grid (`values[y * width + x]`).
@@ -232,6 +249,125 @@ int32_t sub_gridpack_decode_roi_f32(
  * pointers not allocated by this library. Preserves the thread-local error state.
  */
 void sub_gridpack_free(void *ptr);
+
+/**
+ * Spatial metadata describing a 3D row-major volumetric grid
+ * indexed as `values[(z * height + y) * width + x]`.
+ */
+typedef struct SubGridPackVolumeSpec {
+    uint32_t width;              /**< Grid width in voxels (> 0). */
+    uint32_t height;             /**< Grid height in voxels (> 0). */
+    uint32_t depth;              /**< Grid depth in voxels (>= 2). */
+    uint32_t nodata_bits;        /**< IEEE-754 f32 NoData bit pattern when has_nodata != 0. */
+    double   origin_x_m;         /**< Origin X coordinate. */
+    double   origin_y_m;         /**< Origin Y coordinate. */
+    double   origin_z_m;         /**< Origin Z coordinate. */
+    float    cell_size_x_m;      /**< Spacing along X (> 0). */
+    float    cell_size_y_m;      /**< Spacing along Y (> 0). */
+    float    cell_size_z_m;      /**< Spacing along Z (> 0). */
+    uint8_t  has_nodata;         /**< Non-zero to enable NoData mask preservation. */
+    uint8_t  origin_bottom_left; /**< 0 = top-left Y, non-zero = bottom-left Y. */
+    uint8_t  origin_z_reversed;  /**< 0 = +Z slices, non-zero = -Z slices. */
+    uint8_t  axis_unit_kind;     /**< SUB_GRIDPACK_AXIS_* value. */
+} SubGridPackVolumeSpec;
+
+/**
+ * Parsed metadata from the 64-byte base header and 32-byte 3D volumetric
+ * extension header (`SGP1` v5 with `SUB_GRIDPACK_FLAG_VOLUMETRIC_3D`).
+ */
+typedef struct SubGridPackVol3DHeaderInfo {
+    SubGridPackHeaderInfo base;           /**< Parsed 64-byte base header. */
+    uint32_t depth;                       /**< Full-resolution depth in voxels. */
+    uint32_t brick_z;                     /**< Brick size along Z (16, 32, or 64). */
+    uint32_t brick_cols_z;                /**< Number of bricks along Z. */
+    uint8_t  brick_shift_z;               /**< Log2 of brick depth (4..=6). */
+    uint8_t  vol_flags;                   /**< SUB_GRIDPACK_VOL_FLAG_* bitmask. */
+    uint8_t  axis_unit_kind;              /**< SUB_GRIDPACK_AXIS_* tag. */
+    uint8_t  _reserved;                   /**< Reserved (0). */
+    double   origin_z_m;                  /**< Origin Z coordinate. */
+    float    cell_size_z_m;               /**< Spacing along Z (> 0). */
+    float    l1_coarse_mult;              /**< Coarse L1 preview multiplier (>= 1.0). */
+    uint32_t ext_crc32;                   /**< CRC32C checksum over extension bytes [0..28]. */
+} SubGridPackVol3DHeaderInfo;
+
+/**
+ * Axis-aligned 3D region of interest in requested-level voxel coordinates.
+ */
+typedef struct SubGridPackRoi3D {
+    uint32_t x;      /**< Starting X index at requested level. */
+    uint32_t y;      /**< Starting Y index at requested level. */
+    uint32_t z;      /**< Starting Z index at requested level. */
+    uint32_t width;  /**< ROI width in voxels (> 0). */
+    uint32_t height; /**< ROI height in voxels (> 0). */
+    uint32_t depth;  /**< ROI depth in voxels (> 0). */
+} SubGridPackRoi3D;
+
+int32_t sub_gridpack_vol3d_header_info(
+    const uint8_t *sgp,
+    size_t sgp_len,
+    SubGridPackVol3DHeaderInfo *out_info
+);
+
+int32_t sub_gridpack_encode_vol3d_f32(
+    const SubGridPackVolumeSpec *spec,
+    const float *values,
+    size_t value_count,
+    uint32_t error_mode,
+    float error_bound,
+    uint32_t brick_xy,
+    uint32_t brick_z,
+    uint8_t vol_flags,
+    uint8_t **out_buf,
+    size_t *out_len
+);
+
+int32_t sub_gridpack_decode_vol3d_f32(
+    const uint8_t *sgp,
+    size_t sgp_len,
+    uint32_t frame_idx,
+    uint32_t level,
+    float **out_values,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint32_t *out_depth
+);
+
+int32_t sub_gridpack_decode_roi3d_f32(
+    const uint8_t *sgp,
+    size_t sgp_len,
+    uint32_t frame_idx,
+    const SubGridPackRoi3D *roi,
+    uint32_t level,
+    float **out_values,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint32_t *out_depth
+);
+
+int32_t sub_gridpack_decode_roi3d_f32_into(
+    const uint8_t *sgp,
+    size_t sgp_len,
+    uint32_t frame_idx,
+    const SubGridPackRoi3D *roi,
+    uint32_t level,
+    float *out_buf,
+    size_t out_cap,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint32_t *out_depth
+);
+
+int32_t sub_gridpack_decode_slice_f32(
+    const uint8_t *sgp,
+    size_t sgp_len,
+    uint32_t frame_idx,
+    uint32_t slice_axis,
+    uint32_t slice_index,
+    uint32_t level,
+    float **out_values,
+    uint32_t *out_width,
+    uint32_t *out_height
+);
 
 #ifdef __cplusplus
 }

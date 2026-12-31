@@ -191,7 +191,9 @@ fn error_bound_cliffs_plateaus_checkerboard_and_extremes() {
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     for y in 0..h as usize {
         for x in 0..w as usize {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let r = ((state >> 33) as f32) / (u32::MAX as f32) * 200.0 - 100.0;
             let cb = if (x ^ y) & 1 == 0 { 50.0 } else { -50.0 };
             noise.push(cb + r);
@@ -266,16 +268,44 @@ fn error_bound_rel_mode_and_nodata_masks() {
 
         // Verify ROI with NoData is bit-identical to full decode crop across all 3 levels.
         for (level, roi) in [
-            (DecodeLevel::L3Full, Roi { x: 60, y: 50, width: 85, height: 70 }),
-            (DecodeLevel::L2Mid, Roi { x: 25, y: 20, width: 50, height: 40 }),
-            (DecodeLevel::L1Coarse, Roi { x: 10, y: 8, width: 28, height: 22 }),
+            (
+                DecodeLevel::L3Full,
+                Roi {
+                    x: 60,
+                    y: 50,
+                    width: 85,
+                    height: 70,
+                },
+            ),
+            (
+                DecodeLevel::L2Mid,
+                Roi {
+                    x: 25,
+                    y: 20,
+                    width: 50,
+                    height: 40,
+                },
+            ),
+            (
+                DecodeLevel::L1Coarse,
+                Roi {
+                    x: 10,
+                    y: 8,
+                    width: 28,
+                    height: 22,
+                },
+            ),
         ] {
             let full = decode_frame(&sgp, 0, level).unwrap();
             let sub = decode_roi(&sgp, 0, roi, level).unwrap();
             let cropped = crop_level(&full.values, full.width, roi);
             assert_eq!(sub.values.len(), cropped.len());
             for (i, (&a, &b)) in sub.values.iter().zip(cropped.iter()).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "NoData ROI mismatch at {i} ({level:?})");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "NoData ROI mismatch at {i} ({level:?})"
+                );
             }
         }
     }
@@ -316,7 +346,11 @@ fn progressive_roi_equivalence_and_asymmetric_orientation_landmarks() {
         );
 
         // Verify full decode at all 3 levels preserves every landmark within level bound.
-        for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+        for level in [
+            DecodeLevel::L1Coarse,
+            DecodeLevel::L2Mid,
+            DecodeLevel::L3Full,
+        ] {
             let s = level.stride();
             let full = decode_frame(&sgp, 0, level).unwrap();
             assert_eq!(full.origin_bottom_left, origin_bottom_left);
@@ -339,17 +373,52 @@ fn progressive_roi_equivalence_and_asymmetric_orientation_landmarks() {
             // Test multiple ROIs: cross-tile interior + right/bottom edges covering landmarks.
             let rois = match level {
                 DecodeLevel::L3Full => vec![
-                    Roi { x: 8, y: 4, width: 244, height: 192 },
-                    Roi { x: 100, y: 90, width: 160, height: 110 },
-                    Roi { x: 0, y: 0, width: 60, height: 190 },
+                    Roi {
+                        x: 8,
+                        y: 4,
+                        width: 244,
+                        height: 192,
+                    },
+                    Roi {
+                        x: 100,
+                        y: 90,
+                        width: 160,
+                        height: 110,
+                    },
+                    Roi {
+                        x: 0,
+                        y: 0,
+                        width: 60,
+                        height: 190,
+                    },
                 ],
                 DecodeLevel::L2Mid => vec![
-                    Roi { x: 4, y: 2, width: 122, height: 96 },
-                    Roi { x: 50, y: 45, width: 80, height: 55 },
+                    Roi {
+                        x: 4,
+                        y: 2,
+                        width: 122,
+                        height: 96,
+                    },
+                    Roi {
+                        x: 50,
+                        y: 45,
+                        width: 80,
+                        height: 55,
+                    },
                 ],
                 DecodeLevel::L1Coarse => vec![
-                    Roi { x: 2, y: 1, width: 61, height: 48 },
-                    Roi { x: 20, y: 10, width: 45, height: 40 },
+                    Roi {
+                        x: 2,
+                        y: 1,
+                        width: 61,
+                        height: 48,
+                    },
+                    Roi {
+                        x: 20,
+                        y: 10,
+                        width: 45,
+                        height: 40,
+                    },
                 ],
             };
 
@@ -360,7 +429,8 @@ fn progressive_roi_equivalence_and_asymmetric_orientation_landmarks() {
                 assert_eq!(sub.origin_bottom_left, origin_bottom_left);
 
                 // Check spatial origin shift sign matches orientation contract.
-                let expected_ox = spec.origin_x_m + f64::from(roi.x) * f64::from(full.cell_size_x_m);
+                let expected_ox =
+                    spec.origin_x_m + f64::from(roi.x) * f64::from(full.cell_size_x_m);
                 let expected_oy = if origin_bottom_left {
                     spec.origin_y_m + f64::from(roi.y) * f64::from(full.cell_size_y_m)
                 } else {
@@ -545,7 +615,11 @@ fn time_series_i_and_p_frames_drift_free_and_roi() {
     for (f, orig) in owned_frames[..4].iter().enumerate() {
         let dec = decode_frame(&sgp_ll, f as u32, DecodeLevel::L3Full).unwrap();
         for (i, (&a, &b)) in orig.iter().zip(dec.values.iter()).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "lossless series mismatch frame {f} cell {i}");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "lossless series mismatch frame {f} cell {i}"
+            );
         }
     }
 }
@@ -563,9 +637,11 @@ fn l1_prefix_ratio_and_compression_on_512_dem() {
         for x in 0..w as usize {
             let xf = x as f64;
             let base = 420.0 + 0.18 * xf - 0.12 * yf;
-            let oct1 = 115.0 * (tau * (0.866 * xf + 0.5 * yf) / 720.0).sin()
+            let oct1 = 115.0
+                * (tau * (0.866 * xf + 0.5 * yf) / 720.0).sin()
                 * (tau * (-0.5 * xf + 0.866 * yf) / 640.0).cos();
-            let oct2 = 48.0 * (tau * (0.707 * xf - 0.707 * yf) / 340.0 + 0.7).sin()
+            let oct2 = 48.0
+                * (tau * (0.707 * xf - 0.707 * yf) / 340.0 + 0.7).sin()
                 * (tau * (0.707 * xf + 0.707 * yf) / 310.0 + 0.3).cos();
             let oct3 = 16.5 * (tau * xf / 160.0 + 1.4).sin() + 12.0 * (tau * yf / 145.0).cos();
             let oct4 = 4.2 * (tau * xf / 78.0 + 0.4).sin() * (tau * yf / 72.0 + 1.1).cos();
@@ -656,11 +732,17 @@ fn adversarial_headers_streams_and_non_finite_rejection() {
 
     let mut bad_ver = valid.clone();
     bad_ver[4] = 99;
-    assert_eq!(read_header(&bad_ver), Err(GridError::UnsupportedVersion(99)));
+    assert_eq!(
+        read_header(&bad_ver),
+        Err(GridError::UnsupportedVersion(99))
+    );
 
     let mut old_ver2 = valid.clone();
     old_ver2[4] = 2;
-    assert_eq!(read_header(&old_ver2), Err(GridError::UnsupportedVersion(2)));
+    assert_eq!(
+        read_header(&old_ver2),
+        Err(GridError::UnsupportedVersion(2))
+    );
 
     // 5. Header CRC mismatch on single bit flip
     let mut bad_crc = valid.clone();
@@ -716,7 +798,10 @@ fn adversarial_headers_streams_and_non_finite_rejection() {
     let bad_tile_cols = with_recomputed_crc(&|b| {
         b[52..56].copy_from_slice(&999u32.to_le_bytes());
     });
-    assert_eq!(read_header(&bad_tile_cols), Err(GridError::InvalidTileTable));
+    assert_eq!(
+        read_header(&bad_tile_cols),
+        Err(GridError::InvalidTileTable)
+    );
 
     let bad_cell = with_recomputed_crc(&|b| {
         b[40..44].copy_from_slice(&(-1.0f32).to_le_bytes());
@@ -753,10 +838,30 @@ fn adversarial_headers_streams_and_non_finite_rejection() {
         })
     );
     for bad_roi in [
-        Roi { x: 0, y: 0, width: 0, height: 10 },
-        Roi { x: 0, y: 0, width: 10, height: 0 },
-        Roi { x: 60, y: 0, width: 10, height: 10 },
-        Roi { x: u32::MAX, y: 0, width: 1, height: 1 },
+        Roi {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 10,
+        },
+        Roi {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 0,
+        },
+        Roi {
+            x: 60,
+            y: 0,
+            width: 10,
+            height: 10,
+        },
+        Roi {
+            x: u32::MAX,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
     ] {
         assert_eq!(
             decode_roi(&valid, 0, bad_roi, DecodeLevel::L3Full),
@@ -792,7 +897,11 @@ fn scalar_and_parallel_bit_exact_parity_across_modes_and_rois() {
             }
         }
 
-        for bound in [ErrorBound::Abs(1e-3), ErrorBound::Rel(1e-4), ErrorBound::Lossless] {
+        for bound in [
+            ErrorBound::Abs(1e-3),
+            ErrorBound::Rel(1e-4),
+            ErrorBound::Lossless,
+        ] {
             let sgp_default = encode_grid(&spec, &data, bound, tile_size).unwrap();
             let sgp_scalar = encode_grid_scalar(&spec, &data, bound, tile_size).unwrap();
             assert_eq!(
@@ -801,7 +910,11 @@ fn scalar_and_parallel_bit_exact_parity_across_modes_and_rois() {
             );
             assert_eq!(read_header(&sgp_default).unwrap().version, VERSION);
 
-            for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+            for level in [
+                DecodeLevel::L1Coarse,
+                DecodeLevel::L2Mid,
+                DecodeLevel::L3Full,
+            ] {
                 let f_def = decode_frame(&sgp_default, 0, level).unwrap();
                 let f_sca = decode_frame_scalar(&sgp_default, 0, level).unwrap();
                 assert_eq!(f_def.width, f_sca.width);
@@ -824,7 +937,11 @@ fn scalar_and_parallel_bit_exact_parity_across_modes_and_rois() {
                 let r_def = decode_roi(&sgp_default, 0, roi, level).unwrap();
                 let r_sca = decode_roi_scalar(&sgp_default, 0, roi, level).unwrap();
                 for (i, (&a, &b)) in r_def.values.iter().zip(r_sca.values.iter()).enumerate() {
-                    assert_eq!(a.to_bits(), b.to_bits(), "ROI scalar/parallel mismatch at {i}");
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "ROI scalar/parallel mismatch at {i}"
+                    );
                 }
                 let cropped = crop_level(&f_def.values, f_def.width, roi);
                 for (i, (&a, &b)) in r_def.values.iter().zip(cropped.iter()).enumerate() {
@@ -839,8 +956,16 @@ fn scalar_and_parallel_bit_exact_parity_across_modes_and_rois() {
     let h = 192u32;
     let spec = base_spec(w, h);
     let f0 = synth_terrain(w as usize, h as usize);
-    let f1: Vec<f32> = f0.iter().enumerate().map(|(i, &v)| v + 0.05 * ((i & 31) as f32)).collect();
-    let f2: Vec<f32> = f1.iter().enumerate().map(|(i, &v)| v - 0.03 * ((i & 15) as f32)).collect();
+    let f1: Vec<f32> = f0
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v + 0.05 * ((i & 31) as f32))
+        .collect();
+    let f2: Vec<f32> = f1
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v - 0.03 * ((i & 15) as f32))
+        .collect();
     let frames = [f0.as_slice(), f1.as_slice(), f2.as_slice()];
 
     let s_def = encode_series(&spec, &frames, ErrorBound::Abs(1e-3), 64, 0).unwrap();
@@ -1187,7 +1312,8 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         assert_eq!(p_series, c_series);
         assert_eq!(p_series, cs_series);
 
-        let pf = decode_frame_with_ops::<PortableTileOps>(&p_series, 1, DecodeLevel::L3Full).unwrap();
+        let pf =
+            decode_frame_with_ops::<PortableTileOps>(&p_series, 1, DecodeLevel::L3Full).unwrap();
         let cf = decode_frame_with_ops::<CountingOps>(&p_series, 1, DecodeLevel::L3Full).unwrap();
         let csf =
             decode_frame_scalar_with_ops::<CountingOps>(&p_series, 1, DecodeLevel::L3Full).unwrap();
@@ -1199,11 +1325,11 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         )
         .unwrap();
         assert_eq!(meta_f, pf.meta());
-        for (a, (b, (c, d))) in pf
-            .values
-            .iter()
-            .zip(cf.values.iter().zip(csf.values.iter().zip(reuse_buf.iter())))
-        {
+        for (a, (b, (c, d))) in pf.values.iter().zip(
+            cf.values
+                .iter()
+                .zip(csf.values.iter().zip(reuse_buf.iter())),
+        ) {
             assert_eq!(a.to_bits(), b.to_bits());
             assert_eq!(a.to_bits(), c.to_bits());
             assert_eq!(a.to_bits(), d.to_bits());
@@ -1217,12 +1343,12 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         .unwrap();
         assert_eq!(meta_fs, pf.meta());
 
-        let pr = decode_roi_with_ops::<PortableTileOps>(&p_series, 1, roi, DecodeLevel::L3Full)
+        let pr =
+            decode_roi_with_ops::<PortableTileOps>(&p_series, 1, roi, DecodeLevel::L3Full).unwrap();
+        let cr =
+            decode_roi_with_ops::<CountingOps>(&p_series, 1, roi, DecodeLevel::L3Full).unwrap();
+        let csr = decode_roi_scalar_with_ops::<CountingOps>(&p_series, 1, roi, DecodeLevel::L3Full)
             .unwrap();
-        let cr = decode_roi_with_ops::<CountingOps>(&p_series, 1, roi, DecodeLevel::L3Full).unwrap();
-        let csr =
-            decode_roi_scalar_with_ops::<CountingOps>(&p_series, 1, roi, DecodeLevel::L3Full)
-                .unwrap();
         let meta_r = decode_roi_with_ops_into::<CountingOps>(
             &p_series,
             1,
@@ -1232,11 +1358,11 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
         )
         .unwrap();
         assert_eq!(meta_r, pr.meta());
-        for (a, (b, (c, d))) in pr
-            .values
-            .iter()
-            .zip(cr.values.iter().zip(csr.values.iter().zip(reuse_buf.iter())))
-        {
+        for (a, (b, (c, d))) in pr.values.iter().zip(
+            cr.values
+                .iter()
+                .zip(csr.values.iter().zip(reuse_buf.iter())),
+        ) {
             assert_eq!(a.to_bits(), b.to_bits());
             assert_eq!(a.to_bits(), c.to_bits());
             assert_eq!(a.to_bits(), d.to_bits());
@@ -1259,37 +1385,81 @@ fn dispatch_tile_ops_hooks_and_defensive_bounds() {
     let mut scratch = TileScratch::default();
     assert!(matches!(
         encode_tile_lossy_with_kernels::<PortableStzKernels>(
-            None, false, 0, 64, 1e-3, false, false, &mut scratch
+            None,
+            false,
+            0,
+            64,
+            1e-3,
+            false,
+            false,
+            &mut scratch
         ),
         Err(GridError::InvalidTileSize(64))
     ));
     assert!(matches!(
         encode_tile_lossy_with_kernels::<PortableStzKernels>(
-            None, false, 257, 64, 1e-3, false, false, &mut scratch
+            None,
+            false,
+            257,
+            64,
+            1e-3,
+            false,
+            false,
+            &mut scratch
         ),
         Err(GridError::InvalidTileSize(257))
     ));
     assert!(matches!(
         encode_tile_lossless_with_kernels::<PortableStzKernels>(
-            None, false, 0, 64, false, &mut scratch
+            None,
+            false,
+            0,
+            64,
+            false,
+            &mut scratch
         ),
         Err(GridError::InvalidTileSize(64))
     ));
     assert!(matches!(
         decode_tile_lossy_with_kernels::<PortableStzKernels>(
-            &[], &[], &[], false, 0, 64, 1e-3, false, 3, &mut scratch
+            &[],
+            &[],
+            &[],
+            false,
+            0,
+            64,
+            1e-3,
+            false,
+            3,
+            &mut scratch
         ),
         Err(GridError::InvalidTileSize(64))
     ));
     assert!(matches!(
         decode_tile_lossy_with_rans::<ScalarRansDecoder>(
-            &[], &[], &[], false, 257, 64, 1e-3, false, 3, &mut scratch
+            &[],
+            &[],
+            &[],
+            false,
+            257,
+            64,
+            1e-3,
+            false,
+            3,
+            &mut scratch
         ),
         Err(GridError::InvalidTileSize(257))
     ));
     assert!(matches!(
         decode_tile_lossless_with_kernels::<PortableStzKernels>(
-            &[], &[], &[], false, 257, 64, 3, &mut scratch
+            &[],
+            &[],
+            &[],
+            false,
+            257,
+            64,
+            3,
+            &mut scratch
         ),
         Err(GridError::InvalidTileSize(257))
     ));
@@ -1325,7 +1495,11 @@ fn decode_into_reuses_allocation_and_clears_on_error() {
     let meta = decode_frame_into(&sgp, 0, DecodeLevel::L3Full, &mut out).unwrap();
     assert_eq!(meta, expected_full.meta());
     assert_eq!(out.len(), full_len);
-    assert_eq!(out.as_ptr(), orig_ptr, "decode_frame_into unexpectedly reallocated");
+    assert_eq!(
+        out.as_ptr(),
+        orig_ptr,
+        "decode_frame_into unexpectedly reallocated"
+    );
     assert_eq!(out.capacity(), orig_cap);
     for (i, (&a, &b)) in out.iter().zip(expected_full.values.iter()).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "frame_into mismatch at {i}");
@@ -1358,7 +1532,11 @@ fn decode_into_reuses_allocation_and_clears_on_error() {
     assert_eq!(meta2, expected_full.meta());
     assert_eq!(out.as_ptr(), orig_ptr);
     for (i, (&a, &b)) in out.iter().zip(expected_full.values.iter()).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "frame_scalar_into mismatch at {i}");
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "frame_scalar_into mismatch at {i}"
+        );
     }
 
     // Corrupt tile payload (late error) returns Err and clears `out`.
@@ -1536,7 +1714,11 @@ fn lossless_rejects_non_canonical_nan_payloads() {
         let sgp = encode_grid(&spec, &data, bound, 64).unwrap();
         let dec = decode_frame(&sgp, 0, DecodeLevel::L3Full).unwrap();
         for (i, (&orig, &got)) in data.iter().zip(dec.values.iter()).enumerate() {
-            assert_eq!(orig.to_bits(), got.to_bits(), "bit mismatch at {i} ({bound:?})");
+            assert_eq!(
+                orig.to_bits(),
+                got.to_bits(),
+                "bit mismatch at {i} ({bound:?})"
+            );
         }
     }
 }
@@ -1582,7 +1764,11 @@ fn lossy_never_manufactures_finite_nodata_sentinel() {
         }
         let sgp = encode_series(&spec, &[&f0, &f1], ErrorBound::Abs(1.0), 64, 0).unwrap();
         for (fi, orig) in [&f0, &f1].iter().enumerate() {
-            for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+            for level in [
+                DecodeLevel::L1Coarse,
+                DecodeLevel::L2Mid,
+                DecodeLevel::L3Full,
+            ] {
                 let dec = decode_frame(&sgp, fi as u32, level).unwrap();
                 let s = level.stride();
                 for ly in 0..dec.height {
@@ -1615,7 +1801,11 @@ fn lossless_canonicalizes_non_finite_predictors() {
     let sgp5 = encode_grid(&spec5, &data5, ErrorBound::Lossless, 64).unwrap();
     let dec5 = decode_frame(&sgp5, 0, DecodeLevel::L3Full).unwrap();
     for (i, (&a, &b)) in data5.iter().zip(dec5.values.iter()).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "1D overflow lossless mismatch at {i}");
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "1D overflow lossless mismatch at {i}"
+        );
     }
 
     // 2D multi-frame lossless I+P series with ±f32::MAX across L1/L2/L3 stencils.
@@ -1684,7 +1874,11 @@ fn rel_error_bound_rounds_downward_for_subnormal_range() {
     let f1 = [-0.0f32, -0.0f32, -0.0f32];
     let sgp_z = encode_series(&spec3, &[&f0, &f1], ErrorBound::Rel(0.5), 64, 0).unwrap();
     for (fi, orig) in [&f0, &f1].iter().enumerate() {
-        for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+        for level in [
+            DecodeLevel::L1Coarse,
+            DecodeLevel::L2Mid,
+            DecodeLevel::L3Full,
+        ] {
             let d = decode_frame(&sgp_z, fi as u32, level).unwrap();
             for (i, &val) in d.values.iter().enumerate() {
                 assert_ne!(

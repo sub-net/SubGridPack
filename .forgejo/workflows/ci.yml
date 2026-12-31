@@ -96,6 +96,14 @@ jobs:
           "${bin_dir}/sub-gridpack" roi "${work}/grid.sgp" --frame 0 --level l3 \
             --x 64 --y 64 --width 128 --height 128 -o "${work}/grid.roi.f32"
           "${bin_dir}/sub-gridpack" verify "${work}/grid.sgp" --reference "${work}/grid.f32"
+          "${bin_dir}/sub-gridpack" pack3d --synthetic --width 48 --height 40 --depth 24 \
+            --brick-xy 32 --brick-z 16 --error-bound 0.001 --bias-neutral \
+            -o "${work}/vol.sgp"
+          "${bin_dir}/sub-gridpack" info "${work}/vol.sgp"
+          "${bin_dir}/sub-gridpack" unpack3d "${work}/vol.sgp" --level l3 -o "${work}/vol.out.f32"
+          "${bin_dir}/sub-gridpack" roi3d "${work}/vol.sgp" --x 8 --y 8 --z 4 --width 24 --height 20 --depth 12 -o "${work}/vol.roi.f32"
+          "${bin_dir}/sub-gridpack" slice "${work}/vol.sgp" --axis xy --index 10 -o "${work}/vol.xy.f32"
+          "${bin_dir}/sub-gridpack" verify "${work}/vol.sgp"
           "${bin_dir}/sub-gridpack" measure --check-gates
 
           # C99 FFI smoke and SONAME verification

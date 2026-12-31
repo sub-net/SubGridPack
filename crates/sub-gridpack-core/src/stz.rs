@@ -680,7 +680,9 @@ fn parse_quant_into_scratch<R: RansDecoder>(
     if (flags & SUB_HAS_OUTLIERS) != 0 {
         let out_count = read_u32_checked(data, cursor)? as usize;
         if out_count > expected_syms {
-            return Err(GridError::CorruptTilePayload("outlier count exceeds symbols"));
+            return Err(GridError::CorruptTilePayload(
+                "outlier count exceeds symbols",
+            ));
         }
         let bytes = read_slice_checked(data, cursor, out_count * 4)?;
         outliers.reserve(out_count);
@@ -693,7 +695,9 @@ fn parse_quant_into_scratch<R: RansDecoder>(
         return Err(GridError::TruncatedInput);
     }
     if exact && *cursor != data.len() {
-        return Err(GridError::CorruptTilePayload("trailing bytes in tile level"));
+        return Err(GridError::CorruptTilePayload(
+            "trailing bytes in tile level",
+        ));
     }
     Ok(all_zero)
 }
@@ -734,7 +738,9 @@ fn parse_deq_and_patches_into<R: RansDecoder>(
             return Err(GridError::CorruptTilePayload("unused side-stream entries"));
         }
         if exact && *cursor != data.len() {
-            return Err(GridError::CorruptTilePayload("trailing bytes in tile level"));
+            return Err(GridError::CorruptTilePayload(
+                "trailing bytes in tile level",
+            ));
         }
         let dst = ensure_f32_len(deq_buf, expected_syms);
         dst.fill(0.0);
@@ -744,14 +750,18 @@ fn parse_deq_and_patches_into<R: RansDecoder>(
     if !has_ext_q && !has_outliers {
         if expected_syms == 0 {
             if exact && *cursor != data.len() {
-                return Err(GridError::CorruptTilePayload("trailing bytes in tile level"));
+                return Err(GridError::CorruptTilePayload(
+                    "trailing bytes in tile level",
+                ));
             }
             return Ok(());
         }
         let sym_len = read_u32_checked(data, cursor)? as usize;
         let sym_slice = read_slice_checked(data, cursor, sym_len)?;
         if exact && *cursor != data.len() {
-            return Err(GridError::CorruptTilePayload("trailing bytes in tile level"));
+            return Err(GridError::CorruptTilePayload(
+                "trailing bytes in tile level",
+            ));
         }
         let dst = ensure_f32_len(deq_buf, expected_syms);
         R::decode_dequant_f32_into_slice(sym_slice, deq_lut, dst, rans_dec)?;
@@ -977,28 +987,20 @@ fn predict_1d_col_odd(grid: &[f32], w: usize, h: usize, x: usize, y: usize) -> f
         let has_up = y >= 3;
         let has_down = y + 3 < h;
         if has_up && has_down {
-            (-grid[(y - 3) * w + x]
-                + 9.0 * grid[(y - 1) * w + x]
-                + 9.0 * grid[(y + 1) * w + x]
+            (-grid[(y - 3) * w + x] + 9.0 * grid[(y - 1) * w + x] + 9.0 * grid[(y + 1) * w + x]
                 - grid[(y + 3) * w + x])
                 * 0.0625
         } else if has_down {
-            (3.0 * grid[(y - 1) * w + x]
-                + 6.0 * grid[(y + 1) * w + x]
-                - grid[(y + 3) * w + x])
+            (3.0 * grid[(y - 1) * w + x] + 6.0 * grid[(y + 1) * w + x] - grid[(y + 3) * w + x])
                 * 0.125
         } else if has_up {
-            (-grid[(y - 3) * w + x]
-                + 6.0 * grid[(y - 1) * w + x]
-                + 3.0 * grid[(y + 1) * w + x])
+            (-grid[(y - 3) * w + x] + 6.0 * grid[(y - 1) * w + x] + 3.0 * grid[(y + 1) * w + x])
                 * 0.125
         } else {
             0.5 * (grid[(y - 1) * w + x] + grid[(y + 1) * w + x])
         }
     } else if y >= 5 {
-        (3.0 * grid[(y - 5) * w + x]
-            - 10.0 * grid[(y - 3) * w + x]
-            + 15.0 * grid[(y - 1) * w + x])
+        (3.0 * grid[(y - 5) * w + x] - 10.0 * grid[(y - 3) * w + x] + 15.0 * grid[(y - 1) * w + x])
             * 0.125
     } else if y >= 3 {
         1.5 * grid[(y - 1) * w + x] - 0.5 * grid[(y - 3) * w + x]
@@ -1072,8 +1074,7 @@ fn predict_compact_col(b_grid: &[f32], b_w: usize, c_h: usize, k: usize, j: usiz
                 - b_grid[(j + 2) * b_w + k])
                 * 0.0625
         } else if has_down {
-            (3.0 * b_grid[j * b_w + k]
-                + 6.0 * b_grid[(j + 1) * b_w + k]
+            (3.0 * b_grid[j * b_w + k] + 6.0 * b_grid[(j + 1) * b_w + k]
                 - b_grid[(j + 2) * b_w + k])
                 * 0.125
         } else if has_up {
@@ -1085,8 +1086,7 @@ fn predict_compact_col(b_grid: &[f32], b_w: usize, c_h: usize, k: usize, j: usiz
             0.5 * (b_grid[j * b_w + k] + b_grid[(j + 1) * b_w + k])
         }
     } else if j >= 2 {
-        (3.0 * b_grid[(j - 2) * b_w + k]
-            - 10.0 * b_grid[(j - 1) * b_w + k]
+        (3.0 * b_grid[(j - 2) * b_w + k] - 10.0 * b_grid[(j - 1) * b_w + k]
             + 15.0 * b_grid[j * b_w + k])
             * 0.125
     } else if j >= 1 {
@@ -1206,8 +1206,8 @@ pub(crate) fn decode_refine_iframe_from_coarse_deq(
             if (w & 1) == 0 {
                 // Trailing odd column k = c_w - 1 (x = w - 1 >= 7)
                 let kl = c_w - 1;
-                let vl = (3.0 * src[kl - 2] - 10.0 * src[kl - 1] + 15.0 * src[kl]) * 0.125
-                    + bd_row[kl];
+                let vl =
+                    (3.0 * src[kl - 2] - 10.0 * src[kl - 1] + 15.0 * src[kl]) * 0.125 + bd_row[kl];
                 dst_row[w - 2] = src[kl];
                 dst_row[w - 1] = vl;
                 b_row[kl] = vl;
@@ -1434,7 +1434,13 @@ pub(crate) fn decode_refine_iframe_from_coarse_deq(
 /// Map a local refinement symbol index (`local in 0..(w*h - ceil(w/2)*ceil(h/2))`) to its `(x, y)`
 /// coordinate within the `w x h` refined grid.
 #[inline(always)]
-fn refine_sym_to_xy(local: usize, b_w: usize, c_w: usize, b_count: usize, d_base: usize) -> (usize, usize) {
+fn refine_sym_to_xy(
+    local: usize,
+    b_w: usize,
+    c_w: usize,
+    b_count: usize,
+    d_base: usize,
+) -> (usize, usize) {
     if local < b_count {
         let j = local / b_w;
         let k = local % b_w;
@@ -1635,13 +1641,27 @@ fn quantize_row_iframe<const WRITE_OUT: bool>(
 
     if WRITE_OUT {
         for i in 0..n {
-            out[i] =
-                q.push_iframe(tgts[i], preds[i], eb, eb_safe, step, inv_step_f32, inv_step_f64);
+            out[i] = q.push_iframe(
+                tgts[i],
+                preds[i],
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+            );
         }
     } else {
         for i in 0..n {
-            let _ =
-                q.push_iframe(tgts[i], preds[i], eb, eb_safe, step, inv_step_f32, inv_step_f64);
+            let _ = q.push_iframe(
+                tgts[i],
+                preds[i],
+                eb,
+                eb_safe,
+                step,
+                inv_step_f32,
+                inv_step_f64,
+            );
         }
     }
 }
@@ -3232,14 +3252,7 @@ fn encode_l1_hierarchy_lossy_pframe<K: StzKernels>(
                 let base = prev_l1_coarse[j * l1_w + i];
                 let pred = predict_l1(l1_delta, l1_w, i, j);
                 let (d_hat, r_hat) = q_l1.push_quant(
-                    target,
-                    base,
-                    pred,
-                    eb_l1,
-                    eb_safe,
-                    step_l1,
-                    inv_f32,
-                    inv_f64,
+                    target, base, pred, eb_l1, eb_safe, step_l1, inv_f32, inv_f64,
                 );
                 l1_delta[j * l1_w + i] = d_hat;
                 l1_recon[j * l1_w + i] = r_hat;
@@ -3266,14 +3279,7 @@ fn encode_l1_hierarchy_lossy_pframe<K: StzKernels>(
             let base = prev_l1_coarse[(j * 4) * l1_w + (i * 4)];
             let pred = predict_l1(a_delta, b_w, i, j);
             let (d_hat, r_hat) = q_l1.push_quant(
-                target,
-                base,
-                pred,
-                eb_l1,
-                eb_safe,
-                step_l1,
-                inv_f32,
-                inv_f64,
+                target, base, pred, eb_l1, eb_safe, step_l1, inv_f32, inv_f64,
             );
             a_delta[j * b_w + i] = d_hat;
             a_recon[j * b_w + i] = r_hat;
@@ -3370,7 +3376,9 @@ pub(crate) fn decode_tile_lossy_with_kernels<K: StzKernels>(
     let l1_flags = read_u8_checked(l1_slice, &mut cursor)?;
     let has_eff_eb = (l1_flags & SUB_HAS_EFFECTIVE_EB) != 0;
     if has_eff_eb != expect_effective_eb {
-        return Err(GridError::CorruptTilePayload("unexpected effective_eb flag"));
+        return Err(GridError::CorruptTilePayload(
+            "unexpected effective_eb flag",
+        ));
     }
     let eb = if has_eff_eb {
         let bits = read_u32_checked(l1_slice, &mut cursor)?;
@@ -3978,11 +3986,7 @@ pub(crate) fn encode_tile_lossless_with_kernels<K: StzKernels>(
             }
         }
 
-        let l1_flags = if has_mask {
-            SUB_HAS_NODATA
-        } else {
-            0
-        };
+        let l1_flags = if has_mask { SUB_HAS_NODATA } else { 0 };
         l1_out.push(l1_flags);
         l1_out.extend_from_slice(&anchor.to_bits().to_le_bytes());
         if has_mask {

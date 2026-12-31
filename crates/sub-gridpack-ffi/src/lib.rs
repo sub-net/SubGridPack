@@ -8,7 +8,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-use sub_gridpack_core::{read_header, DecodeLevel, ErrorBound, GridSpec, Roi, SgpHeader};
+use sub_gridpack_core::{
+    decode_roi3d, decode_roi3d_into, decode_slice, decode_volume, encode_volume, read_header,
+    read_volume_header, AxisUnitKind, BrickConfig3D, DecodeLevel, ErrorBound, GridSpec, Roi, Roi3D,
+    SgpHeader, SliceAxis, Vol3DOptions, VolumeSpec, DEFAULT_L1_COARSE_MULT, VOL_FLAGS_KNOWN_MASK,
+    VOL_FLAG_BIAS_NEUTRAL_QUANT, VOL_FLAG_HPEZ_AUTOTUNE, VOL_FLAG_ORIGIN_Z_REVERSED,
+    VOL_FLAG_PERIODIC_XYZ,
+};
 use sub_gridpack_simd::{decode_frame, decode_frame_into, decode_roi, encode_grid};
 
 pub const SUB_GRIDPACK_OK: i32 = 0;
@@ -219,7 +225,10 @@ fn parse_level(level: u32) -> Result<DecodeLevel, (i32, &'static str)> {
         SUB_GRIDPACK_LEVEL_L1 => Ok(DecodeLevel::L1Coarse),
         SUB_GRIDPACK_LEVEL_L2 => Ok(DecodeLevel::L2Mid),
         SUB_GRIDPACK_LEVEL_L3 => Ok(DecodeLevel::L3Full),
-        _ => Err((SUB_GRIDPACK_ERR_ARG, "invalid decode level (expected 1, 2, or 3)")),
+        _ => Err((
+            SUB_GRIDPACK_ERR_ARG,
+            "invalid decode level (expected 1, 2, or 3)",
+        )),
     }
 }
 
@@ -228,7 +237,10 @@ fn parse_error_bound(mode: u32, bound: f32) -> Result<ErrorBound, (i32, &'static
         SUB_GRIDPACK_MODE_ABS => Ok(ErrorBound::Abs(bound)),
         SUB_GRIDPACK_MODE_REL => Ok(ErrorBound::Rel(bound)),
         SUB_GRIDPACK_MODE_LOSSLESS => Ok(ErrorBound::Lossless),
-        _ => Err((SUB_GRIDPACK_ERR_ARG, "invalid error mode (expected 0, 1, or 2)")),
+        _ => Err((
+            SUB_GRIDPACK_ERR_ARG,
+            "invalid error mode (expected 0, 1, or 2)",
+        )),
     }
 }
 
@@ -366,9 +378,7 @@ pub unsafe extern "C" fn sub_gridpack_encode_f32(
             set_error(SUB_GRIDPACK_ERR_NULL, "null pointer argument");
             return SUB_GRIDPACK_ERR_NULL;
         }
-        if value_count == 0
-            || value_count > (isize::MAX as usize) / std::mem::size_of::<f32>()
-        {
+        if value_count == 0 || value_count > (isize::MAX as usize) / std::mem::size_of::<f32>() {
             set_error(SUB_GRIDPACK_ERR_ARG, "invalid value_count");
             return SUB_GRIDPACK_ERR_ARG;
         }
@@ -693,6 +703,555 @@ pub unsafe extern "C" fn sub_gridpack_decode_roi_f32(
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SubGridPackVolumeSpec {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub nodata_bits: u32,
+    pub origin_x_m: f64,
+    pub origin_y_m: f64,
+    pub origin_z_m: f64,
+    pub cell_size_x_m: f32,
+    pub cell_size_y_m: f32,
+    pub cell_size_z_m: f32,
+    pub has_nodata: u8,
+    pub origin_bottom_left: u8,
+    pub origin_z_reversed: u8,
+    pub axis_unit_kind: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SubGridPackVol3DHeaderInfo {
+    pub base: SubGridPackHeaderInfo,
+    pub depth: u32,
+    pub brick_z: u32,
+    pub brick_cols_z: u32,
+    pub brick_shift_z: u8,
+    pub vol_flags: u8,
+    pub axis_unit_kind: u8,
+    pub _reserved: u8,
+    pub origin_z_m: f64,
+    pub cell_size_z_m: f32,
+    pub l1_coarse_mult: f32,
+    pub ext_crc32: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SubGridPackRoi3D {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+/// # Safety
+/// `sgp` must be readable for `sgp_len` bytes and `out_info` must be a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sub_gridpack_vol3d_header_info(
+    sgp: *const u8,
+    sgp_len: usize,
+    out_info: *mut SubGridPackVol3DHeaderInfo,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if out_info.is_null() {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null out_info pointer");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        let bytes = match unsafe { slice_from_raw_bytes(sgp, sgp_len) } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let (h, ext) = match read_volume_header(bytes) {
+            Ok(pair) => pair,
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                return SUB_GRIDPACK_ERR_CODEC;
+            }
+        };
+        let info = SubGridPackVol3DHeaderInfo {
+            base: SubGridPackHeaderInfo {
+                version: h.version,
+                flags: h.flags,
+                error_mode: h.error_mode,
+                tile_shift: h.tile_shift,
+                tile_size: h.tile_size(),
+                width: h.width,
+                height: h.height,
+                frame_count: h.frame_count,
+                error_bound: h.error_bound,
+                nodata_bits: h.nodata_bits,
+                header_crc32: h.header_crc32,
+                origin_x_m: h.origin_x_m,
+                origin_y_m: h.origin_y_m,
+                cell_size_x_m: h.cell_size_x_m,
+                cell_size_y_m: h.cell_size_y_m,
+                tile_cols: h.tile_cols,
+                tile_rows: h.tile_rows,
+            },
+            depth: ext.depth,
+            brick_z: ext.brick_z(),
+            brick_cols_z: ext.brick_cols_z,
+            brick_shift_z: ext.brick_shift_z,
+            vol_flags: ext.vol_flags,
+            axis_unit_kind: ext.axis_unit_kind as u8,
+            _reserved: 0,
+            origin_z_m: ext.origin_z_m,
+            cell_size_z_m: ext.cell_size_z_m,
+            l1_coarse_mult: ext.l1_coarse_mult,
+            ext_crc32: ext.ext_crc32,
+        };
+        unsafe { out_info.write(info) };
+        clear_error();
+        SUB_GRIDPACK_OK
+    }));
+    match res {
+        Ok(c) => c,
+        Err(p) => {
+            record_panic(p);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
+/// # Safety
+/// `spec` must be readable, `values` must be readable for `value_count` `f32` elements,
+/// and `out_buf` and `out_len` must be valid writable pointers.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sub_gridpack_encode_vol3d_f32(
+    spec: *const SubGridPackVolumeSpec,
+    values: *const f32,
+    value_count: usize,
+    error_mode: u32,
+    error_bound: f32,
+    brick_xy: u32,
+    brick_z: u32,
+    vol_flags: u8,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if spec.is_null() || values.is_null() || out_buf.is_null() || out_len.is_null() {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null pointer argument");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        if (vol_flags & !VOL_FLAGS_KNOWN_MASK) != 0 {
+            set_error(SUB_GRIDPACK_ERR_ARG, "unknown vol_flags bits");
+            return SUB_GRIDPACK_ERR_ARG;
+        }
+        if value_count > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+            set_error(SUB_GRIDPACK_ERR_ARG, "invalid value_count");
+            return SUB_GRIDPACK_ERR_ARG;
+        }
+        let s = unsafe { *spec };
+        let axis_unit_kind = match AxisUnitKind::from_u8(s.axis_unit_kind) {
+            Ok(k) => k,
+            Err(_) => {
+                set_error(SUB_GRIDPACK_ERR_ARG, "invalid axis_unit_kind");
+                return SUB_GRIDPACK_ERR_ARG;
+            }
+        };
+        let bound = match error_mode {
+            SUB_GRIDPACK_MODE_ABS => ErrorBound::Abs(error_bound),
+            SUB_GRIDPACK_MODE_REL => ErrorBound::Rel(error_bound),
+            SUB_GRIDPACK_MODE_LOSSLESS => ErrorBound::Lossless,
+            _ => {
+                set_error(SUB_GRIDPACK_ERR_ARG, "invalid error_mode");
+                return SUB_GRIDPACK_ERR_ARG;
+            }
+        };
+        let vspec = VolumeSpec {
+            width: s.width,
+            height: s.height,
+            depth: s.depth,
+            origin_xyz: [s.origin_x_m, s.origin_y_m, s.origin_z_m],
+            cell_size_xyz: [s.cell_size_x_m, s.cell_size_y_m, s.cell_size_z_m],
+            origin_bottom_left: s.origin_bottom_left != 0,
+            origin_z_reversed: s.origin_z_reversed != 0
+                || (vol_flags & VOL_FLAG_ORIGIN_Z_REVERSED) != 0,
+            axis_unit_kind,
+            nodata_bits: (s.has_nodata != 0).then_some(s.nodata_bits),
+        };
+        let opts = Vol3DOptions {
+            bricks: BrickConfig3D { brick_xy, brick_z },
+            hpez_autotune: (vol_flags & VOL_FLAG_HPEZ_AUTOTUNE) != 0,
+            bias_neutral_quant: (vol_flags & VOL_FLAG_BIAS_NEUTRAL_QUANT) != 0,
+            periodic_xyz: (vol_flags & VOL_FLAG_PERIODIC_XYZ) != 0,
+            l1_coarse_mult: DEFAULT_L1_COARSE_MULT,
+            keyframe_interval: 10,
+        };
+        let vals = unsafe { slice::from_raw_parts(values, value_count) };
+        match encode_volume(&vspec, vals, bound, &opts) {
+            Ok(encoded) => match alloc_bytes(&encoded) {
+                Ok(ptr) => {
+                    unsafe {
+                        out_buf.write(ptr);
+                        out_len.write(encoded.len());
+                    }
+                    clear_error();
+                    SUB_GRIDPACK_OK
+                }
+                Err((code, msg)) => {
+                    set_error(code, msg);
+                    code
+                }
+            },
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                SUB_GRIDPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(c) => c,
+        Err(p) => {
+            record_panic(p);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
+/// # Safety
+/// `sgp` must be readable for `sgp_len` bytes. All output pointers must be valid and writable.
+#[no_mangle]
+pub unsafe extern "C" fn sub_gridpack_decode_vol3d_f32(
+    sgp: *const u8,
+    sgp_len: usize,
+    frame_idx: u32,
+    level: u32,
+    out_values: *mut *mut f32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_depth: *mut u32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if out_values.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+            || out_depth.is_null()
+        {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null output pointer");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        let bytes = match unsafe { slice_from_raw_bytes(sgp, sgp_len) } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let dec_level = match parse_level(level) {
+            Ok(l) => l,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        match decode_volume(bytes, frame_idx, dec_level) {
+            Ok(vol) => match alloc_f32s(&vol.values) {
+                Ok(ptr) => {
+                    unsafe {
+                        out_values.write(ptr);
+                        out_width.write(vol.width);
+                        out_height.write(vol.height);
+                        out_depth.write(vol.depth);
+                    }
+                    clear_error();
+                    SUB_GRIDPACK_OK
+                }
+                Err((code, msg)) => {
+                    set_error(code, msg);
+                    code
+                }
+            },
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                SUB_GRIDPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(c) => c,
+        Err(p) => {
+            record_panic(p);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
+/// # Safety
+/// `sgp` must be readable for `sgp_len` bytes, `roi` must be readable, and all output pointers
+/// must be valid and writable.
+#[no_mangle]
+pub unsafe extern "C" fn sub_gridpack_decode_roi3d_f32(
+    sgp: *const u8,
+    sgp_len: usize,
+    frame_idx: u32,
+    roi: *const SubGridPackRoi3D,
+    level: u32,
+    out_values: *mut *mut f32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_depth: *mut u32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if roi.is_null()
+            || out_values.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+            || out_depth.is_null()
+        {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null pointer argument");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        let bytes = match unsafe { slice_from_raw_bytes(sgp, sgp_len) } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let dec_level = match parse_level(level) {
+            Ok(l) => l,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let cr = unsafe { *roi };
+        let core_roi = Roi3D {
+            x: cr.x,
+            y: cr.y,
+            z: cr.z,
+            width: cr.width,
+            height: cr.height,
+            depth: cr.depth,
+        };
+        match decode_roi3d(bytes, frame_idx, core_roi, dec_level) {
+            Ok(vol) => match alloc_f32s(&vol.values) {
+                Ok(ptr) => {
+                    unsafe {
+                        out_values.write(ptr);
+                        out_width.write(vol.width);
+                        out_height.write(vol.height);
+                        out_depth.write(vol.depth);
+                    }
+                    clear_error();
+                    SUB_GRIDPACK_OK
+                }
+                Err((code, msg)) => {
+                    set_error(code, msg);
+                    code
+                }
+            },
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                SUB_GRIDPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(c) => c,
+        Err(p) => {
+            record_panic(p);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
+/// # Safety
+/// `sgp` must be readable for `sgp_len` bytes, `roi` must be readable, `out_buf` must be writable
+/// for `out_cap` `f32` elements (non-overlapping with `sgp`), and output dimension pointers must
+/// be valid and writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sub_gridpack_decode_roi3d_f32_into(
+    sgp: *const u8,
+    sgp_len: usize,
+    frame_idx: u32,
+    roi: *const SubGridPackRoi3D,
+    level: u32,
+    out_buf: *mut f32,
+    out_cap: usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_depth: *mut u32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if roi.is_null()
+            || out_buf.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+            || out_depth.is_null()
+        {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null pointer argument");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        if out_cap > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+            set_error(SUB_GRIDPACK_ERR_ARG, "invalid out_cap");
+            return SUB_GRIDPACK_ERR_ARG;
+        }
+        let bytes = match unsafe { slice_from_raw_bytes(sgp, sgp_len) } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let dec_level = match parse_level(level) {
+            Ok(l) => l,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let cr = unsafe { *roi };
+        let Some(need) = (cr.width as usize)
+            .checked_mul(cr.height as usize)
+            .and_then(|v| v.checked_mul(cr.depth as usize))
+        else {
+            set_error(SUB_GRIDPACK_ERR_ARG, "ROI dimensions overflow");
+            return SUB_GRIDPACK_ERR_ARG;
+        };
+        if out_cap < need {
+            set_error(SUB_GRIDPACK_ERR_ARG, "output buffer capacity too small");
+            return SUB_GRIDPACK_ERR_ARG;
+        }
+        let core_roi = Roi3D {
+            x: cr.x,
+            y: cr.y,
+            z: cr.z,
+            width: cr.width,
+            height: cr.height,
+            depth: cr.depth,
+        };
+        let mut buf = Vec::new();
+        match decode_roi3d_into(bytes, frame_idx, core_roi, dec_level, &mut buf) {
+            Ok(meta) => {
+                if buf.len() > out_cap {
+                    set_error(SUB_GRIDPACK_ERR_ARG, "output buffer capacity too small");
+                    return SUB_GRIDPACK_ERR_ARG;
+                }
+                if !buf.is_empty() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            buf.as_ptr().cast::<u8>(),
+                            out_buf.cast::<u8>(),
+                            buf.len() * std::mem::size_of::<f32>(),
+                        );
+                    }
+                }
+                unsafe {
+                    out_width.write(meta.width);
+                    out_height.write(meta.height);
+                    out_depth.write(meta.depth);
+                }
+                clear_error();
+                SUB_GRIDPACK_OK
+            }
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                SUB_GRIDPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(c) => c,
+        Err(p) => {
+            record_panic(p);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
+/// # Safety
+/// `sgp` must be readable for `sgp_len` bytes and all output pointers must be valid and writable.
+#[no_mangle]
+pub unsafe extern "C" fn sub_gridpack_decode_slice_f32(
+    sgp: *const u8,
+    sgp_len: usize,
+    frame_idx: u32,
+    slice_axis: u32,
+    slice_index: u32,
+    level: u32,
+    out_values: *mut *mut f32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if out_values.is_null() || out_width.is_null() || out_height.is_null() {
+            set_error(SUB_GRIDPACK_ERR_NULL, "null output pointer");
+            return SUB_GRIDPACK_ERR_NULL;
+        }
+        let bytes = match unsafe { slice_from_raw_bytes(sgp, sgp_len) } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let dec_level = match parse_level(level) {
+            Ok(l) => l,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let axis = match slice_axis {
+            0 => SliceAxis::Xy { z: slice_index },
+            1 => SliceAxis::Xz { y: slice_index },
+            2 => SliceAxis::Yz { x: slice_index },
+            _ => {
+                set_error(SUB_GRIDPACK_ERR_ARG, "invalid slice_axis");
+                return SUB_GRIDPACK_ERR_ARG;
+            }
+        };
+        match decode_slice(bytes, frame_idx, axis, dec_level) {
+            Ok(grid) => match alloc_f32s(&grid.values) {
+                Ok(ptr) => {
+                    unsafe {
+                        out_values.write(ptr);
+                        out_width.write(grid.width);
+                        out_height.write(grid.height);
+                    }
+                    clear_error();
+                    SUB_GRIDPACK_OK
+                }
+                Err((code, msg)) => {
+                    set_error(code, msg);
+                    code
+                }
+            },
+            Err(err) => {
+                set_error(SUB_GRIDPACK_ERR_CODEC, err.to_string());
+                SUB_GRIDPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(c) => c,
+        Err(p) => {
+            record_panic(p);
+            SUB_GRIDPACK_ERR_PANIC
+        }
+    }
+}
+
 /// # Safety
 /// If `ptr` is non-null, it must be a pointer returned by `sub_gridpack_encode_f32`,
 /// `sub_gridpack_decode_f32`, or `sub_gridpack_decode_roi_f32`, and must not be freed
@@ -822,7 +1381,12 @@ mod tests {
                     &mut sgp_ptr,
                     &mut sgp_len,
                 );
-                assert_eq!(rc, SUB_GRIDPACK_OK, "{}", CStr::from_ptr(sub_gridpack_error()).to_string_lossy());
+                assert_eq!(
+                    rc,
+                    SUB_GRIDPACK_OK,
+                    "{}",
+                    CStr::from_ptr(sub_gridpack_error()).to_string_lossy()
+                );
                 assert!(!sgp_ptr.is_null());
                 assert!(sgp_len > 64);
 
@@ -1058,8 +1622,7 @@ mod tests {
             };
 
             let port_sgp =
-                encode_grid_with_ops::<PortableTileOps>(&core_spec, grid, core_bound, 128)
-                    .unwrap();
+                encode_grid_with_ops::<PortableTileOps>(&core_spec, grid, core_bound, 128).unwrap();
 
             unsafe {
                 let mut sgp_ptr: *mut u8 = ptr::null_mut();
@@ -1078,7 +1641,11 @@ mod tests {
                     SUB_GRIDPACK_OK
                 );
                 let ffi_sgp = slice::from_raw_parts(sgp_ptr, sgp_len);
-                assert_eq!(ffi_sgp, port_sgp.as_slice(), "FFI encode differs from portable");
+                assert_eq!(
+                    ffi_sgp,
+                    port_sgp.as_slice(),
+                    "FFI encode differs from portable"
+                );
 
                 for (c_lvl, core_lvl) in [
                     (SUB_GRIDPACK_LEVEL_L1, DecodeLevel::L1Coarse),
@@ -1158,8 +1725,16 @@ mod tests {
 
         // Also verify P-frame decode & ROI decode parity through FFI.
         let frame0 = synthetic_terrain(w, h);
-        let frame1: Vec<f32> = frame0.iter().enumerate().map(|(i, &v)| v + (i % 7) as f32 * 0.02).collect();
-        let frame2: Vec<f32> = frame1.iter().enumerate().map(|(i, &v)| v - (i % 5) as f32 * 0.015).collect();
+        let frame1: Vec<f32> = frame0
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + (i % 7) as f32 * 0.02)
+            .collect();
+        let frame2: Vec<f32> = frame1
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v - (i % 5) as f32 * 0.015)
+            .collect();
         let series_spec = GridSpec {
             width: w,
             height: h,

@@ -12,13 +12,6 @@ pub mod avx2_rans;
 
 pub use avx2_rans::Avx2RansDecoder;
 
-#[cfg(target_arch = "x86_64")]
-use sub_gridpack_core::dispatch::{
-    decode_refine_iframe_from_coarse_deq_inline, decode_refine_lossless_inline,
-    encode_rans_with_scratch_inline, encode_refine_lossless_inline,
-    encode_refine_lossy_iframe_inline, encode_refine_lossy_pframe_compact_inline,
-    reconstruct_pframe_from_delta_inline,
-};
 use sub_gridpack_core::dispatch::{
     decode_frame_scalar_with_ops, decode_frame_scalar_with_ops_into, decode_frame_with_ops,
     decode_frame_with_ops_into, decode_roi_scalar_with_ops, decode_roi_scalar_with_ops_into,
@@ -26,6 +19,13 @@ use sub_gridpack_core::dispatch::{
     encode_grid_with_ops, encode_series_scalar_with_ops, encode_series_with_ops, DecodedGridMeta,
     KernelTileOps, PortableStzKernels, PortableTileOps, QuantAcc, RansDecoder, RansEncScratch,
     RansError, RansScratch, StzKernels, XorAcc, XorDecRef,
+};
+#[cfg(target_arch = "x86_64")]
+use sub_gridpack_core::dispatch::{
+    decode_refine_iframe_from_coarse_deq_inline, decode_refine_lossless_inline,
+    encode_rans_with_scratch_inline, encode_refine_lossless_inline,
+    encode_refine_lossy_iframe_inline, encode_refine_lossy_pframe_compact_inline,
+    reconstruct_pframe_from_delta_inline,
 };
 use sub_gridpack_core::{DecodeLevel, DecodedGrid, ErrorBound, GridError, GridSpec, Roi};
 
@@ -961,7 +961,11 @@ mod tests {
                     &mut scratch_simd,
                 )
                 .unwrap();
-                assert_f32_bits_eq(&simd_f32, &ref_f32, &format!("f32 {kind} len={len} pb={pb}"));
+                assert_f32_bits_eq(
+                    &simd_f32,
+                    &ref_f32,
+                    &format!("f32 {kind} len={len} pb={pb}"),
+                );
             }
         }
     }
@@ -1020,8 +1024,7 @@ mod tests {
             for cut in cuts {
                 let mut u8_simd = vec![0u8; len];
                 let mut u8_core = vec![0u8; len];
-                let err_simd =
-                    decode_rans_into_slice(&enc[..cut], &mut u8_simd, &mut scratch_simd);
+                let err_simd = decode_rans_into_slice(&enc[..cut], &mut u8_simd, &mut scratch_simd);
                 let err_core = sub_gridpack_core::rans::decode_rans_into_slice(
                     &enc[..cut],
                     &mut u8_core,
@@ -1038,7 +1041,8 @@ mod tests {
                     &mut f32_simd,
                     &mut scratch_simd,
                 );
-                let ferr_core = core_decode_f32(&enc[..cut], &deq_lut, &mut f32_core, &mut scratch_core);
+                let ferr_core =
+                    core_decode_f32(&enc[..cut], &deq_lut, &mut f32_core, &mut scratch_core);
                 assert_eq!(ferr_simd, ferr_core, "f32 cut={cut} len={len}");
                 assert!(ferr_simd.is_err());
             }
@@ -1107,7 +1111,13 @@ mod tests {
                 false,
                 None,
             ),
-            (dem_finite.as_slice(), ErrorBound::Lossless, 128u32, true, None),
+            (
+                dem_finite.as_slice(),
+                ErrorBound::Lossless,
+                128u32,
+                true,
+                None,
+            ),
         ];
 
         let mut reuse_buf = Vec::new();
@@ -1127,13 +1137,20 @@ mod tests {
                 encode_grid_with_ops::<PortableTileOps>(&spec, dem, bound, tile_size).unwrap();
             let enc_avx2 = encode_grid(&spec, dem, bound, tile_size).unwrap();
             let enc_avx2_scalar = encode_grid_scalar(&spec, dem, bound, tile_size).unwrap();
-            assert_eq!(enc_avx2, enc_port, "encode parallel {bound:?} t={tile_size}");
+            assert_eq!(
+                enc_avx2, enc_port,
+                "encode parallel {bound:?} t={tile_size}"
+            );
             assert_eq!(
                 enc_avx2_scalar, enc_port,
                 "encode scalar {bound:?} t={tile_size}"
             );
 
-            for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+            for level in [
+                DecodeLevel::L1Coarse,
+                DecodeLevel::L2Mid,
+                DecodeLevel::L3Full,
+            ] {
                 let dec_port =
                     decode_frame_with_ops::<PortableTileOps>(&enc_port, 0, level).unwrap();
                 let dec_avx2 = decode_frame(&enc_port, 0, level).unwrap();
@@ -1151,7 +1168,10 @@ mod tests {
 
                 // Also verify decode_frame_into & decode_frame_scalar_into.
                 let meta_par = decode_frame_into(&enc_port, 0, level, &mut reuse_buf).unwrap();
-                assert_eq!((meta_par.width, meta_par.height), (dec_port.width, dec_port.height));
+                assert_eq!(
+                    (meta_par.width, meta_par.height),
+                    (dec_port.width, dec_port.height)
+                );
                 assert_f32_bits_eq(
                     &reuse_buf,
                     &dec_port.values,
@@ -1159,7 +1179,10 @@ mod tests {
                 );
                 let meta_sc =
                     decode_frame_scalar_into(&enc_port, 0, level, &mut reuse_buf).unwrap();
-                assert_eq!((meta_sc.width, meta_sc.height), (dec_port.width, dec_port.height));
+                assert_eq!(
+                    (meta_sc.width, meta_sc.height),
+                    (dec_port.width, dec_port.height)
+                );
                 assert_f32_bits_eq(
                     &reuse_buf,
                     &dec_port.values,
@@ -1189,7 +1212,10 @@ mod tests {
 
                 let mut roi_buf = Vec::new();
                 let rmeta = decode_roi_into(&enc_port, 0, roi, level, &mut roi_buf).unwrap();
-                assert_eq!((rmeta.width, rmeta.height), (roi_port.width, roi_port.height));
+                assert_eq!(
+                    (rmeta.width, rmeta.height),
+                    (roi_port.width, roi_port.height)
+                );
                 assert_f32_bits_eq(
                     &roi_buf,
                     &roi_port.values,
@@ -1238,7 +1264,11 @@ mod tests {
 
             let mut reuse_buf = Vec::new();
             for frame_idx in [0u32, 2, frames - 1] {
-                for level in [DecodeLevel::L1Coarse, DecodeLevel::L2Mid, DecodeLevel::L3Full] {
+                for level in [
+                    DecodeLevel::L1Coarse,
+                    DecodeLevel::L2Mid,
+                    DecodeLevel::L3Full,
+                ] {
                     let dec_port =
                         decode_frame_with_ops::<PortableTileOps>(&enc_port, frame_idx, level)
                             .unwrap();
@@ -1273,13 +1303,8 @@ mod tests {
         let tiny = skewed_payload(64, 99);
         let enc_tiny = encode_rans(&tiny, 1).unwrap();
         let mut out = Vec::new();
-        let res = decode_rans_with_workers_into(
-            &enc_tiny,
-            64 * 1024 * 1024,
-            1,
-            &mut scratch,
-            &mut out,
-        );
+        let res =
+            decode_rans_with_workers_into(&enc_tiny, 64 * 1024 * 1024, 1, &mut scratch, &mut out);
         assert_eq!(res, Err(RansError::TruncatedStream));
         assert!(
             out.capacity() <= 2 * 1024 * 1024,
@@ -1353,7 +1378,10 @@ mod tests {
                 matches!(res_avx2, Err(GridError::CorruptTilePayload(_))),
                 "{label}: expected CorruptTilePayload, got {res_avx2:?}"
             );
-            assert_eq!(res_avx2, res_port, "{label}: AVX2 vs portable error mismatch");
+            assert_eq!(
+                res_avx2, res_port,
+                "{label}: AVX2 vs portable error mismatch"
+            );
         }
 
         // Case 2: Hot AVX2 loop sizes for BOTH PROB_BITS=10 (128x128 -> 12,288 L3 syms)

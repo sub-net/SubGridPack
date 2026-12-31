@@ -82,11 +82,7 @@ pub fn generate_synthetic_dem(
 /// Models a shallow-water flood wave propagating down a meandering valley channel.
 /// Dry cells outside the inundated floodplain remain exactly `0.0 m`; inundated
 /// cells vary smoothly up to ~3.2 m across consecutive timesteps.
-pub fn generate_synthetic_flood_series(
-    width: u32,
-    height: u32,
-    frames: u32,
-) -> Vec<Vec<f32>> {
+pub fn generate_synthetic_flood_series(width: u32, height: u32, frames: u32) -> Vec<Vec<f32>> {
     let w = width as usize;
     let h = height as usize;
     let n_frames = frames.max(1) as usize;
@@ -119,7 +115,8 @@ pub fn generate_synthetic_flood_series(
 
                 let dx = xf - wave_x;
                 let longitudinal = (-dx * dx * inv_2sx2).exp();
-                let pulse = 0.35 + 2.85 * longitudinal * (0.85 + 0.15 * (TAU * (xn * 2.0 - tf)).sin());
+                let pulse =
+                    0.35 + 2.85 * longitudinal * (0.85 + 0.15 * (TAU * (xn * 2.0 - tf)).sin());
                 let depth = cross * cross * pulse;
                 *dst = if depth < 1e-4 { 0.0 } else { depth as f32 };
             }

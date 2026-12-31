@@ -9,16 +9,16 @@ use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::inspect::inspect_container;
+use crate::synthetic::{
+    generate_synthetic_dem, generate_synthetic_flood_series, DEFAULT_NODATA_BITS,
+};
 use sub_gridpack_core::rans::{decode_rans_with_workers, encode_rans, RansScratch};
 use sub_gridpack_core::{DecodeLevel, ErrorBound, GridSpec, Roi};
 use sub_gridpack_simd::{
     active_isa_name, decode_frame, decode_frame_into, decode_frame_scalar,
     decode_frame_scalar_into, decode_rans_with_workers_into, decode_roi, decode_roi_scalar,
     encode_grid, encode_grid_scalar, encode_series, encode_series_scalar,
-};
-use crate::inspect::inspect_container;
-use crate::synthetic::{
-    generate_synthetic_dem, generate_synthetic_flood_series, DEFAULT_NODATA_BITS,
 };
 
 const FULL_WARMUP: usize = 3;
@@ -117,8 +117,16 @@ struct RecoilBenchResult {
 
 pub fn run_measure(opts: MeasureOptions) -> Result<(), String> {
     println!("isa_dispatch: {}", active_isa_name());
-    let warmup = if opts.quick { QUICK_WARMUP } else { FULL_WARMUP };
-    let rounds = if opts.quick { QUICK_ROUNDS } else { FULL_ROUNDS };
+    let warmup = if opts.quick {
+        QUICK_WARMUP
+    } else {
+        FULL_WARMUP
+    };
+    let rounds = if opts.quick {
+        QUICK_ROUNDS
+    } else {
+        FULL_ROUNDS
+    };
 
     let (w1, h1) = if opts.quick { (256, 256) } else { (1024, 1024) };
     let (w2, h2, roi_w, roi_h) = if opts.quick {
@@ -232,8 +240,7 @@ fn bench_dem(
     let enc_warmup = if opts.quick { 0 } else { 1 };
     let enc_rounds = if opts.quick { 1 } else { 3 };
     let encode_scalar_ms = median_ms(enc_warmup, enc_rounds, || {
-        let out = encode_grid_scalar(&spec, &values, bound, tile_size)
-            .expect("encode_grid_scalar");
+        let out = encode_grid_scalar(&spec, &values, bound, tile_size).expect("encode_grid_scalar");
         black_box(out.len());
     });
     let encode_parallel_ms = median_ms(enc_warmup, enc_rounds, || {
@@ -324,9 +331,12 @@ fn bench_dem(
         let roi_parallel = decode_roi(&sgp, 0, roi, DecodeLevel::L3Full)
             .map_err(|e| format!("{label} parallel ROI decode failed: {e}"))?;
 
-        roi_bit_exact = verify_roi_crop_exact(&decoded_scalar.values, width, roi, &roi_scalar.values);
+        roi_bit_exact =
+            verify_roi_crop_exact(&decoded_scalar.values, width, roi, &roi_scalar.values);
         if !roi_bit_exact {
-            return Err(format!("{label}: scalar ROI decode mismatch vs full-frame crop"));
+            return Err(format!(
+                "{label}: scalar ROI decode mismatch vs full-frame crop"
+            ));
         }
         if !slices_bit_exact(&roi_scalar.values, &roi_parallel.values) {
             return Err(format!(
@@ -335,8 +345,8 @@ fn bench_dem(
         }
 
         let s_ms = median_ms(warmup, rounds, || {
-            let r = decode_roi_scalar(&sgp, 0, roi, DecodeLevel::L3Full)
-                .expect("decode_roi_scalar");
+            let r =
+                decode_roi_scalar(&sgp, 0, roi, DecodeLevel::L3Full).expect("decode_roi_scalar");
             black_box(r.values.len());
         });
         let p_ms = median_ms(warmup, rounds, || {
@@ -494,9 +504,8 @@ fn bench_flood_series(
 
     let last_idx = frames - 1;
     let decode_last_into_scalar_ms = median_ms(warmup, rounds, || {
-        let m =
-            decode_frame_scalar_into(&sgp, last_idx, DecodeLevel::L3Full, &mut hot_scalar_buf)
-                .expect("flood decode_frame_scalar_into");
+        let m = decode_frame_scalar_into(&sgp, last_idx, DecodeLevel::L3Full, &mut hot_scalar_buf)
+            .expect("flood decode_frame_scalar_into");
         black_box((m.width, hot_scalar_buf[0]));
     });
     let decode_into_scalar_mb_s = mb_per_s(frame_raw_bytes, decode_last_into_scalar_ms);
@@ -687,7 +696,10 @@ fn print_series_result(r: &SeriesBenchResult, eb: f32) {
 }
 
 fn print_recoil_result(r: &RecoilBenchResult) {
-    println!("=== measure recoil_splits (payload {} B) ===", r.payload_bytes);
+    println!(
+        "=== measure recoil_splits (payload {} B) ===",
+        r.payload_bytes
+    );
     println!("recoil_1split_bytes {}", r.split1_bytes);
     println!("recoil_16split_bytes {}", r.split16_bytes);
     println!("recoil_16split_overhead_pct {:.4}%", r.overhead_pct);
@@ -735,7 +747,8 @@ fn check_gates(
         failures.push("flood_series parallel decode not bit-identical to scalar decode".into());
     }
     if !series.decode_into_bit_exact {
-        failures.push("flood_series decode_frame_into not bit-identical to fresh-alloc decode".into());
+        failures
+            .push("flood_series decode_frame_into not bit-identical to fresh-alloc decode".into());
     }
     if !dem2.roi_bit_exact {
         failures.push("ROI decode not bit-identical to full-frame crop".into());
@@ -806,7 +819,10 @@ fn mb_per_s(bytes: usize, ms: f64) -> f64 {
 }
 
 fn slices_bit_exact(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 pub fn compute_max_abs_err(

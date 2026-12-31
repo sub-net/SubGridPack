@@ -169,10 +169,8 @@ pub(crate) unsafe fn decode_chunk_u8_avx2<const PROB_BITS: i32>(
             let adv_hi = *ADVANCE_LUT_4.get_unchecked(m_hi) as usize;
             let raw_lo = _mm_loadl_epi64(cur.as_ptr().cast::<__m128i>());
             let raw_hi = _mm_loadl_epi64(cur.as_ptr().add(adv_lo).cast::<__m128i>());
-            let sh_lo =
-                _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_lo).as_ptr().cast::<__m128i>());
-            let sh_hi =
-                _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_hi).as_ptr().cast::<__m128i>());
+            let sh_lo = _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_lo).as_ptr().cast::<__m128i>());
+            let sh_hi = _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_hi).as_ptr().cast::<__m128i>());
             (
                 _mm_shuffle_epi8(raw_lo, sh_lo),
                 _mm_shuffle_epi8(raw_hi, sh_hi),
@@ -312,10 +310,8 @@ pub(crate) unsafe fn decode_chunk_dequant_f32_avx2<const PROB_BITS: i32>(
             let adv_hi = *ADVANCE_LUT_4.get_unchecked(m_hi) as usize;
             let raw_lo = _mm_loadl_epi64(cur.as_ptr().cast::<__m128i>());
             let raw_hi = _mm_loadl_epi64(cur.as_ptr().add(adv_lo).cast::<__m128i>());
-            let sh_lo =
-                _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_lo).as_ptr().cast::<__m128i>());
-            let sh_hi =
-                _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_hi).as_ptr().cast::<__m128i>());
+            let sh_lo = _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_lo).as_ptr().cast::<__m128i>());
+            let sh_hi = _mm_load_si128(SHUF_LUT_4.0.get_unchecked(m_hi).as_ptr().cast::<__m128i>());
             (
                 _mm_shuffle_epi8(raw_lo, sh_lo),
                 _mm_shuffle_epi8(raw_hi, sh_hi),

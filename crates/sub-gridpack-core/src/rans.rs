@@ -291,8 +291,7 @@ fn histogram_symbols(symbols: &[u8]) -> [u64; 256] {
     }
     let mut counts = [0u64; 256];
     for i in 0..256 {
-        counts[i] =
-            u64::from(c0[i]) + u64::from(c1[i]) + u64::from(c2[i]) + u64::from(c3[i]);
+        counts[i] = u64::from(c0[i]) + u64::from(c1[i]) + u64::from(c2[i]) + u64::from(c3[i]);
     }
     counts
 }
@@ -843,7 +842,9 @@ fn parse_header<'a>(
         }
     } else {
         let mask_end = pos.checked_add(32).ok_or(RansError::TruncatedStream)?;
-        let mask = encoded.get(pos..mask_end).ok_or(RansError::TruncatedStream)?;
+        let mask = encoded
+            .get(pos..mask_end)
+            .ok_or(RansError::TruncatedStream)?;
         pos = mask_end;
         for (byte_idx, &m) in mask.iter().enumerate() {
             if m == 0 {
@@ -1206,14 +1207,12 @@ fn decode_chunk_u8_dispatch(
     dst: &mut [u8],
 ) -> Result<(), RansError> {
     if prob_bits == PROB_BITS_10 {
-        let lut_arr: &[u32; PROB_SCALE_10 as usize] = lut
-            .try_into()
-            .map_err(|_| RansError::InvalidTable)?;
+        let lut_arr: &[u32; PROB_SCALE_10 as usize] =
+            lut.try_into().map_err(|_| RansError::InvalidTable)?;
         decode_chunk_u8::<PROB_BITS_10, { PROB_SCALE_10 as usize }>(lut_arr, tail, s, dst)
     } else {
-        let lut_arr: &[u32; PROB_SCALE_12 as usize] = lut
-            .try_into()
-            .map_err(|_| RansError::InvalidTable)?;
+        let lut_arr: &[u32; PROB_SCALE_12 as usize] =
+            lut.try_into().map_err(|_| RansError::InvalidTable)?;
         decode_chunk_u8::<PROB_BITS_12, { PROB_SCALE_12 as usize }>(lut_arr, tail, s, dst)
     }
 }
@@ -1227,16 +1226,14 @@ fn decode_chunk_dequant_f32_dispatch(
     dst: &mut [f32],
 ) -> Result<(), RansError> {
     if prob_bits == PROB_BITS_10 {
-        let lut_arr: &[u32; PROB_SCALE_10 as usize] = lut
-            .try_into()
-            .map_err(|_| RansError::InvalidTable)?;
+        let lut_arr: &[u32; PROB_SCALE_10 as usize] =
+            lut.try_into().map_err(|_| RansError::InvalidTable)?;
         decode_chunk_dequant_f32::<PROB_BITS_10, { PROB_SCALE_10 as usize }>(
             lut_arr, deq_lut, tail, s, dst,
         )
     } else {
-        let lut_arr: &[u32; PROB_SCALE_12 as usize] = lut
-            .try_into()
-            .map_err(|_| RansError::InvalidTable)?;
+        let lut_arr: &[u32; PROB_SCALE_12 as usize] =
+            lut.try_into().map_err(|_| RansError::InvalidTable)?;
         decode_chunk_dequant_f32::<PROB_BITS_12, { PROB_SCALE_12 as usize }>(
             lut_arr, deq_lut, tail, s, dst,
         )
@@ -1277,7 +1274,13 @@ fn decode_segment_growing(
         let step = (seg_len - done).min(DECODE_CHUNK_CAP);
         let base = out.len();
         out.resize(base + step, 0);
-        decode_chunk_u8_dispatch(prob_bits, lut, &mut tail, &mut s, &mut out[base..base + step])?;
+        decode_chunk_u8_dispatch(
+            prob_bits,
+            lut,
+            &mut tail,
+            &mut s,
+            &mut out[base..base + step],
+        )?;
         done += step;
     }
 
@@ -1863,8 +1866,14 @@ mod tests {
         // Single-symbol constant stream fused dequant.
         let constant = vec![128u8; 513];
         encode_rans_with_scratch(&constant, 4, &mut enc_scratch, &mut enc).unwrap();
-        decode_rans_dequant_f32_into(&enc, constant.len(), &deq_lut, &mut dec_scratch, &mut dec_f32)
-            .unwrap();
+        decode_rans_dequant_f32_into(
+            &enc,
+            constant.len(),
+            &deq_lut,
+            &mut dec_scratch,
+            &mut dec_f32,
+        )
+        .unwrap();
         assert_eq!(dec_f32, vec![deq_lut[128]; constant.len()]);
     }
 

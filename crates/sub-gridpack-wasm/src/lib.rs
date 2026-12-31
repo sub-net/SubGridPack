@@ -6,8 +6,11 @@
 #![forbid(unsafe_code)]
 
 use sub_gridpack_core::{
-    decode_frame, decode_roi, encode_grid, read_header, DecodeLevel, ErrorBound, GridSpec, Roi,
-    SgpHeader,
+    decode_frame, decode_roi, decode_roi3d_into, decode_slice, decode_volume, encode_grid,
+    encode_volume, read_header, read_volume_header, AxisUnitKind, BrickConfig3D, DecodeLevel,
+    ErrorBound, GridSpec, Roi, Roi3D, SgpHeader, SliceAxis, Vol3DHeaderExt, Vol3DOptions,
+    VolumeSpec, DEFAULT_L1_COARSE_MULT, VOL_FLAG_BIAS_NEUTRAL_QUANT, VOL_FLAG_HPEZ_AUTOTUNE,
+    VOL_FLAG_PERIODIC_XYZ,
 };
 use wasm_bindgen::prelude::*;
 
@@ -34,7 +37,9 @@ fn encode_f32_inner(
     } else if abs_err > 0.0 && abs_err.is_finite() {
         ErrorBound::Abs(abs_err)
     } else {
-        return Err(format!("invalid abs_err {abs_err}: expected >= 0 and finite"));
+        return Err(format!(
+            "invalid abs_err {abs_err}: expected >= 0 and finite"
+        ));
     };
     let spec = GridSpec {
         width: w,
@@ -190,6 +195,173 @@ pub fn decode_roi_f32(
 #[wasm_bindgen]
 pub fn read_header_json(sgp: &[u8]) -> Result<String, JsValue> {
     read_header_json_inner(sgp).map_err(|e| JsValue::from_str(&e))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_vol3d_f32_inner(
+    w: u32,
+    h: u32,
+    d: u32,
+    data: &[f32],
+    abs_err: f32,
+    brick_xy: u32,
+    brick_z: u32,
+    autotune: bool,
+) -> Result<Vec<u8>, String> {
+    let bound = if abs_err == 0.0 {
+        ErrorBound::Lossless
+    } else if abs_err > 0.0 && abs_err.is_finite() {
+        ErrorBound::Abs(abs_err)
+    } else {
+        return Err(format!(
+            "invalid abs_err {abs_err}: expected >= 0 and finite"
+        ));
+    };
+    let spec = VolumeSpec {
+        width: w,
+        height: h,
+        depth: d,
+        origin_xyz: [0.0; 3],
+        cell_size_xyz: [1.0; 3],
+        origin_bottom_left: false,
+        origin_z_reversed: false,
+        axis_unit_kind: AxisUnitKind::Meters,
+        nodata_bits: None,
+    };
+    let opts = Vol3DOptions {
+        bricks: BrickConfig3D { brick_xy, brick_z },
+        hpez_autotune: autotune,
+        bias_neutral_quant: false,
+        periodic_xyz: false,
+        l1_coarse_mult: DEFAULT_L1_COARSE_MULT,
+        keyframe_interval: 10,
+    };
+    encode_volume(&spec, data, bound, &opts).map_err(|e| e.to_string())
+}
+
+fn vol3d_header_to_json(h: &SgpHeader, ext: &Vol3DHeaderExt) -> String {
+    let base = header_to_json(h);
+    let unit = match ext.axis_unit_kind {
+        AxisUnitKind::Meters => "meters",
+        AxisUnitKind::ReciprocalMeter => "reciprocal_meter",
+        AxisUnitKind::Dimensionless => "dimensionless",
+    };
+    format!(
+        concat!(
+            "{{\"base\":{},\"depth\":{},\"brick_shift_z\":{},\"brick_z\":{},",
+            "\"vol_flags\":{},\"hpez_autotune\":{},\"bias_neutral_quant\":{},",
+            "\"origin_z_reversed\":{},\"periodic_xyz\":{},\"axis_unit_kind\":\"{}\",",
+            "\"brick_cols_z\":{},\"origin_z_m\":{},\"cell_size_z_m\":{},",
+            "\"l1_coarse_mult\":{},\"ext_crc32\":{}}}"
+        ),
+        base,
+        ext.depth,
+        ext.brick_shift_z,
+        ext.brick_z(),
+        ext.vol_flags,
+        (ext.vol_flags & VOL_FLAG_HPEZ_AUTOTUNE) != 0,
+        (ext.vol_flags & VOL_FLAG_BIAS_NEUTRAL_QUANT) != 0,
+        ext.origin_z_reversed(),
+        (ext.vol_flags & VOL_FLAG_PERIODIC_XYZ) != 0,
+        unit,
+        ext.brick_cols_z,
+        json_f64(ext.origin_z_m),
+        json_f32(ext.cell_size_z_m),
+        json_f32(ext.l1_coarse_mult),
+        ext.ext_crc32,
+    )
+}
+
+/// Encode a 3D volumetric `f32` grid into an `SGP1` v5 container.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_vol3d_f32(
+    w: u32,
+    h: u32,
+    d: u32,
+    data: &[f32],
+    abs_err: f32,
+    brick_xy: u32,
+    brick_z: u32,
+    autotune: bool,
+) -> Result<Vec<u8>, JsValue> {
+    encode_vol3d_f32_inner(w, h, d, data, abs_err, brick_xy, brick_z, autotune)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Decode a full 3D volumetric frame at progressive level `1`, `2`, or `3`.
+#[wasm_bindgen]
+pub fn decode_vol3d_level_f32(sgp: &[u8], frame_idx: u32, level: u8) -> Result<Vec<f32>, JsValue> {
+    let dec_level = parse_level(level).map_err(|e| JsValue::from_str(&e))?;
+    decode_volume(sgp, frame_idx, dec_level)
+        .map(|v| v.values)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Decode a 3D ROI box touching only intersecting bricks.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_roi3d_f32(
+    sgp: &[u8],
+    frame_idx: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    level: u8,
+) -> Result<Vec<f32>, JsValue> {
+    let dec_level = parse_level(level).map_err(|e| JsValue::from_str(&e))?;
+    let mut out = Vec::new();
+    decode_roi3d_into(
+        sgp,
+        frame_idx,
+        Roi3D {
+            x,
+            y,
+            z,
+            width: w,
+            height: h,
+            depth: d,
+        },
+        dec_level,
+        &mut out,
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(out)
+}
+
+/// Decode a single 2D orthogonal slice (`axis`: `0=XY`, `1=XZ`, `2=YZ`).
+#[wasm_bindgen]
+pub fn decode_slice_f32(
+    sgp: &[u8],
+    frame_idx: u32,
+    axis: u8,
+    index: u32,
+    level: u8,
+) -> Result<Vec<f32>, JsValue> {
+    let dec_level = parse_level(level).map_err(|e| JsValue::from_str(&e))?;
+    let slice = match axis {
+        0 => SliceAxis::Xy { z: index },
+        1 => SliceAxis::Xz { y: index },
+        2 => SliceAxis::Yz { x: index },
+        _ => {
+            return Err(JsValue::from_str(
+                "invalid slice axis: expected 0 (XY), 1 (XZ), or 2 (YZ)",
+            ))
+        }
+    };
+    decode_slice(sgp, frame_idx, slice, dec_level)
+        .map(|g| g.values)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Parse and validate a 3D `SGP1` v5 header and return its metadata as JSON.
+#[wasm_bindgen]
+pub fn read_vol3d_header_json(sgp: &[u8]) -> Result<String, JsValue> {
+    let (h, ext) = read_volume_header(sgp).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(vol3d_header_to_json(&h, &ext))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

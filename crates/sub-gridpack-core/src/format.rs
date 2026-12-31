@@ -10,11 +10,16 @@ use crate::error::GridError;
 
 /// Four-byte file magic for SubGridPack (`SGP1`).
 pub const MAGIC: [u8; 4] = *b"SGP1";
-/// Supported container version (`4` = adaptive `PROB_BITS` 10/12 8-way interleaved
+/// Supported 2D container version (`4` = adaptive `PROB_BITS` 10/12 8-way interleaved
 /// Recoil rANS, canonical lossless XOR, exact P-frame outlier reconstruction).
 pub const VERSION: u8 = 4;
+/// Volumetric 3D extension container version (`5` = 64-byte base header + 32-byte
+/// `Vol3DHeaderExt` when `FLAG_VOLUMETRIC_3D` is set; 2D writes continue emitting `VERSION = 4`).
+pub const VERSION_VOLUMETRIC: u8 = 5;
 /// Fixed header size in bytes.
 pub const HEADER_LEN: usize = 64;
+/// Fixed volumetric 3D extension header size in bytes (`SGP1` v5 with `FLAG_VOLUMETRIC_3D`).
+pub const VOL3D_EXT_LEN: usize = 32;
 /// Frame directory entry size in bytes.
 pub const FRAME_DIR_ENTRY_LEN: usize = 16;
 /// Tile index table entry size in bytes.
@@ -35,9 +40,14 @@ pub const FLAG_ORIGIN_BOTTOM_LEFT: u8 = 1 << 1;
 pub const FLAG_TIME_SERIES: u8 = 1 << 2;
 /// Header flag: lossless exact IEEE-754 bit round-trip mode.
 pub const FLAG_LOSSLESS: u8 = 1 << 3;
-/// Bitmask of all defined header flags.
+/// Header flag (`VERSION_VOLUMETRIC` only): container stores 3D volumetric bricks
+/// with a 32-byte `Vol3DHeaderExt` immediately after the 64-byte base header.
+pub const FLAG_VOLUMETRIC_3D: u8 = 1 << 4;
+/// Bitmask of all defined v4 header flags.
 pub const FLAGS_KNOWN_MASK: u8 =
     FLAG_HAS_NODATA | FLAG_ORIGIN_BOTTOM_LEFT | FLAG_TIME_SERIES | FLAG_LOSSLESS;
+/// Bitmask of all defined v5 header flags.
+pub const FLAGS_KNOWN_MASK_V5: u8 = FLAGS_KNOWN_MASK | FLAG_VOLUMETRIC_3D;
 
 /// Absolute error bound (`|x - x_hat| <= eb`).
 pub const ERROR_MODE_ABS: u8 = 0;
@@ -51,10 +61,14 @@ pub const FRAME_KIND_KEYFRAME: u8 = 0;
 /// Temporal delta frame relative to the preceding reconstructed frame (P-frame).
 pub const FRAME_KIND_DELTA_PREV: u8 = 1;
 
-/// Minimum allowed `tile_shift` (`1 << 6 == 64`).
+/// Minimum allowed `tile_shift` for 2D containers (`1 << 6 == 64`).
 pub const MIN_TILE_SHIFT: u8 = 6;
-/// Maximum allowed `tile_shift` (`1 << 8 == 256`).
+/// Maximum allowed `tile_shift` for 2D containers (`1 << 8 == 256`).
 pub const MAX_TILE_SHIFT: u8 = 8;
+/// Minimum allowed `tile_shift` / `brick_shift_z` for 3D volumetric bricks (`1 << 4 == 16`).
+pub const MIN_BRICK_SHIFT: u8 = 4;
+/// Maximum allowed `tile_shift` / `brick_shift_z` for 3D volumetric bricks (`1 << 6 == 64`).
+pub const MAX_BRICK_SHIFT: u8 = 6;
 
 /// Parsed 64-byte `SGP1` container header.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,6 +120,12 @@ impl SgpHeader {
     #[inline]
     pub const fn is_lossless(&self) -> bool {
         (self.flags & FLAG_LOSSLESS) != 0 || self.error_mode == ERROR_MODE_LOSSLESS
+    }
+
+    /// Returns `true` if `FLAG_VOLUMETRIC_3D` is set (`SGP1` v5 volumetric volume).
+    #[inline]
+    pub const fn is_volumetric_3d(&self) -> bool {
+        (self.flags & FLAG_VOLUMETRIC_3D) != 0
     }
 
     /// Total number of macro-tiles per frame (`tile_cols * tile_rows`).
@@ -173,7 +193,7 @@ impl SgpHeader {
             return Err(GridError::InvalidMagic);
         }
         let version = data[4];
-        if version != VERSION {
+        if version != VERSION && version != VERSION_VOLUMETRIC {
             return Err(GridError::UnsupportedVersion(version));
         }
 
@@ -187,9 +207,15 @@ impl SgpHeader {
         }
 
         let flags = data[5];
-        if (flags & !FLAGS_KNOWN_MASK) != 0 {
+        let known_mask = if version == VERSION_VOLUMETRIC {
+            FLAGS_KNOWN_MASK_V5
+        } else {
+            FLAGS_KNOWN_MASK
+        };
+        if (flags & !known_mask) != 0 {
             return Err(GridError::InvalidFlags(flags));
         }
+        let is_vol3d = (flags & FLAG_VOLUMETRIC_3D) != 0;
 
         let error_mode = data[6];
         if error_mode > ERROR_MODE_LOSSLESS {
@@ -197,7 +223,12 @@ impl SgpHeader {
         }
 
         let tile_shift = data[7];
-        if !(MIN_TILE_SHIFT..=MAX_TILE_SHIFT).contains(&tile_shift) {
+        let valid_shift = if is_vol3d {
+            (MIN_BRICK_SHIFT..=MAX_BRICK_SHIFT).contains(&tile_shift)
+        } else {
+            (MIN_TILE_SHIFT..=MAX_TILE_SHIFT).contains(&tile_shift)
+        };
+        if !valid_shift {
             let bad = if tile_shift < 32 {
                 1u32 << tile_shift
             } else {
@@ -350,10 +381,23 @@ pub(crate) fn parse_frame_directory_with_header(
     sgp: &[u8],
     header: &SgpHeader,
 ) -> Result<Vec<FrameDirEntry>, GridError> {
+    let dir_start = if header.is_volumetric_3d() {
+        HEADER_LEN + VOL3D_EXT_LEN
+    } else {
+        HEADER_LEN
+    };
+    parse_frame_directory_at(sgp, header, dir_start)
+}
+
+pub(crate) fn parse_frame_directory_at(
+    sgp: &[u8],
+    header: &SgpHeader,
+    dir_start: usize,
+) -> Result<Vec<FrameDirEntry>, GridError> {
     let dir_bytes = (header.frame_count as usize)
         .checked_mul(FRAME_DIR_ENTRY_LEN)
         .ok_or(GridError::InvalidFrameDirectory)?;
-    let dir_end = HEADER_LEN
+    let dir_end = dir_start
         .checked_add(dir_bytes)
         .ok_or(GridError::InvalidFrameDirectory)?;
     if sgp.len() < dir_end {
@@ -363,7 +407,7 @@ pub(crate) fn parse_frame_directory_with_header(
     let mut entries = Vec::with_capacity(header.frame_count as usize);
     let file_len = sgp.len() as u64;
     for i in 0..header.frame_count as usize {
-        let base = HEADER_LEN + i * FRAME_DIR_ENTRY_LEN;
+        let base = dir_start + i * FRAME_DIR_ENTRY_LEN;
         let frame_offset = read_u64_le(sgp, base);
         let frame_byte_len = read_u32_le(sgp, base + 8);
         let frame_kind = sgp[base + 12];
@@ -476,9 +520,12 @@ pub(crate) fn parse_frame_tile_layout(
     })
 }
 
-/// Inspect byte-level progressive layout for a single frame (for `info` and `measure`).
+/// Inspect byte-level progressive layout for a single 2D frame (for `info` and `measure`).
 pub fn inspect_frame_levels(sgp: &[u8], frame_idx: u32) -> Result<FrameLevelSummary, GridError> {
     let header = SgpHeader::parse(sgp)?;
+    if header.is_volumetric_3d() {
+        return Err(GridError::InvalidFlags(header.flags));
+    }
     if frame_idx >= header.frame_count {
         return Err(GridError::FrameOutOfBounds {
             frame_idx,

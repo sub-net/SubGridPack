@@ -575,20 +575,15 @@ mod tests {
         // row 3: [ND, ND, 30, ND, ND] -> [30, 30, 30, 30, 30]
         let nd = f32::NAN;
         let mut grid = vec![
-            nd, nd, nd, nd, nd,
-            nd, 10.0, nd, nd, 20.0,
-            nd, nd, nd, nd, nd,
-            nd, nd, 30.0, nd, nd,
+            nd, nd, nd, nd, nd, nd, 10.0, nd, nd, 20.0, nd, nd, nd, nd, nd, nd, nd, 30.0, nd, nd,
         ];
         let (mask, has_nd) = extract_nodata_mask(&grid, None);
         assert!(has_nd);
 
         fill_nodata_scanline(&mut grid, 5, 4, &mask);
         let expected = vec![
-            10.0, 10.0, 10.0, 20.0, 20.0,
-            10.0, 10.0, 10.0, 20.0, 20.0,
-            10.0, 10.0, 10.0, 20.0, 20.0,
-            30.0, 30.0, 30.0, 30.0, 30.0,
+            10.0, 10.0, 10.0, 20.0, 20.0, 10.0, 10.0, 10.0, 20.0, 20.0, 10.0, 10.0, 10.0, 20.0,
+            20.0, 30.0, 30.0, 30.0, 30.0, 30.0,
         ];
         assert_eq!(grid, expected);
 
@@ -651,8 +646,7 @@ mod tests {
                 *b = (st >> 24) as u8;
             }
             *dense.last_mut().unwrap() &= last_mask;
-            encode_bitmask_with_scratch(&dense, num_cells, &mut enc_scratch, &mut enc_buf)
-                .unwrap();
+            encode_bitmask_with_scratch(&dense, num_cells, &mut enc_scratch, &mut enc_buf).unwrap();
             decode_bitmask_into(&enc_buf, num_cells, &mut dec_scratch, &mut dec_buf).unwrap();
             assert_eq!(dec_buf, dense);
         }

@@ -3,6 +3,7 @@
 mod inspect;
 mod measure;
 mod synthetic;
+mod vol3d_cli;
 
 use std::env;
 use std::fs;
@@ -33,6 +34,10 @@ fn main() {
         "pack" => cmd_pack(&rest),
         "unpack" => cmd_unpack(&rest),
         "roi" => cmd_roi(&rest),
+        "pack3d" => vol3d_cli::cmd_pack3d(&rest),
+        "unpack3d" => vol3d_cli::cmd_unpack3d(&rest),
+        "roi3d" => vol3d_cli::cmd_roi3d(&rest),
+        "slice" => vol3d_cli::cmd_slice(&rest),
         "info" => cmd_info(&rest),
         "verify" => cmd_verify(&rest),
         "measure" => cmd_measure(&rest),
@@ -60,6 +65,10 @@ USAGE:
   sub-gridpack pack [IN.raw] -o OUT.sgp --width W --height H [OPTIONS]
   sub-gridpack unpack IN.sgp -o OUT.raw [--frame N] [--level l1|l2|l3]
   sub-gridpack roi IN.sgp -o OUT.raw --x X --y Y --width W --height H [--frame N] [--level l1|l2|l3]
+  sub-gridpack pack3d [IN.raw|--synthetic] -o OUT.sgp --width W --height H --depth D [OPTIONS]
+  sub-gridpack unpack3d IN.sgp -o OUT.raw [--frame N] [--level l1|l2|l3]
+  sub-gridpack roi3d IN.sgp -o OUT.raw --x X --y Y --z Z --width W --height H --depth D [--frame N] [--level l1|l2|l3]
+  sub-gridpack slice IN.sgp -o OUT.raw --axis xy|xz|yz --index N [--frame N] [--level l1|l2|l3]
   sub-gridpack info IN.sgp [--json]
   sub-gridpack verify IN.sgp [--reference REF.raw] [--frame N]
   sub-gridpack measure [--quick] [--check-gates] [--tile-size 64|128|256] [--error-bound F] [--nodata-border N]
@@ -144,7 +153,9 @@ fn parse_level(s: &str) -> Result<DecodeLevel, String> {
         "l1" | "1" | "coarse" => Ok(DecodeLevel::L1Coarse),
         "l2" | "2" | "mid" => Ok(DecodeLevel::L2Mid),
         "l3" | "3" | "full" => Ok(DecodeLevel::L3Full),
-        _ => Err(format!("invalid decode level '{s}' (expected l1, l2, or l3)")),
+        _ => Err(format!(
+            "invalid decode level '{s}' (expected l1, l2, or l3)"
+        )),
     }
 }
 
@@ -199,7 +210,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--width" => width = Some(parse_u32(next_arg(args, &mut i, "--width")?, "--width")?),
-            "--height" => height = Some(parse_u32(next_arg(args, &mut i, "--height")?, "--height")?),
+            "--height" => {
+                height = Some(parse_u32(next_arg(args, &mut i, "--height")?, "--height")?)
+            }
             "--frames" => frames = parse_u32(next_arg(args, &mut i, "--frames")?, "--frames")?,
             "--error-bound" => {
                 abs_err = Some(parse_f32(
@@ -224,16 +237,12 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 origin_y_m = parse_f64(next_arg(args, &mut i, "--origin-y")?, "--origin-y")?
             }
             "--cell-size-x" => {
-                cell_size_x_m = parse_f32(
-                    next_arg(args, &mut i, "--cell-size-x")?,
-                    "--cell-size-x",
-                )?
+                cell_size_x_m =
+                    parse_f32(next_arg(args, &mut i, "--cell-size-x")?, "--cell-size-x")?
             }
             "--cell-size-y" => {
-                cell_size_y_m = parse_f32(
-                    next_arg(args, &mut i, "--cell-size-y")?,
-                    "--cell-size-y",
-                )?
+                cell_size_y_m =
+                    parse_f32(next_arg(args, &mut i, "--cell-size-y")?, "--cell-size-y")?
             }
             "--origin-bottom-left" => origin_bottom_left = true,
             "--nodata" => {
@@ -252,7 +261,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 print_usage();
                 return Ok(());
             }
-            other if other.starts_with('-') => return Err(format!("unknown pack option '{other}'")),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown pack option '{other}'"))
+            }
             pos => positional.push(pos.to_string()),
         }
         i += 1;
@@ -262,9 +273,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         return Err("cannot combine --synthetic-dem and --synthetic-flood".into());
     }
 
-    let mode_count = usize::from(abs_err.is_some())
-        + usize::from(rel_err.is_some())
-        + usize::from(lossless);
+    let mode_count =
+        usize::from(abs_err.is_some()) + usize::from(rel_err.is_some()) + usize::from(lossless);
     if mode_count > 1 {
         return Err("specify at most one of --error-bound, --rel-error, or --lossless".into());
     }
@@ -284,7 +294,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     };
 
     if !matches!(tile_size, 64 | 128 | 256) {
-        return Err(format!("--tile-size must be 64, 128, or 256 (got {tile_size})"));
+        return Err(format!(
+            "--tile-size must be 64, 128, or 256 (got {tile_size})"
+        ));
     }
     if frames == 0 {
         return Err("--frames must be >= 1".into());
@@ -307,7 +319,11 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         match (output, positional.as_slice()) {
             (Some(o), [inp]) => (Some(inp.clone()), o),
             (None, [inp, o]) => (Some(inp.clone()), o.clone()),
-            _ => return Err("pack requires <IN.raw> and -o <OUT.sgp> (or <IN.raw> <OUT.sgp>)".into()),
+            _ => {
+                return Err(
+                    "pack requires <IN.raw> and -o <OUT.sgp> (or <IN.raw> <OUT.sgp>)".into(),
+                )
+            }
         }
     };
 
@@ -328,7 +344,10 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
 
     let sgp = if synthetic_dem {
         if frames > 1 {
-            return Err("--synthetic-dem generates a single frame (use --synthetic-flood for multi-frame)".into());
+            return Err(
+                "--synthetic-dem generates a single frame (use --synthetic-flood for multi-frame)"
+                    .into(),
+            );
         }
         let border = if nodata_bits.is_some() { 2 } else { 0 };
         let nd_bits = nodata_bits.unwrap_or(DEFAULT_NODATA_BITS);
@@ -401,7 +420,9 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
     let (input_path, output_path) = match (output, positional.as_slice()) {
         (Some(o), [inp]) => (inp.clone(), o),
         (None, [inp, o]) => (inp.clone(), o.clone()),
-        _ => return Err("unpack requires <IN.sgp> and -o <OUT.raw> (or <IN.sgp> <OUT.raw>)".into()),
+        _ => {
+            return Err("unpack requires <IN.sgp> and -o <OUT.raw> (or <IN.sgp> <OUT.raw>)".into())
+        }
     };
 
     let sgp = fs::read(&input_path).map_err(|e| format!("failed to read '{input_path}': {e}"))?;
@@ -435,7 +456,9 @@ fn cmd_roi(args: &[String]) -> Result<(), String> {
             "--x" => x = Some(parse_u32(next_arg(args, &mut i, "--x")?, "--x")?),
             "--y" => y = Some(parse_u32(next_arg(args, &mut i, "--y")?, "--y")?),
             "--width" => width = Some(parse_u32(next_arg(args, &mut i, "--width")?, "--width")?),
-            "--height" => height = Some(parse_u32(next_arg(args, &mut i, "--height")?, "--height")?),
+            "--height" => {
+                height = Some(parse_u32(next_arg(args, &mut i, "--height")?, "--height")?)
+            }
             "--frame" => frame_idx = parse_u32(next_arg(args, &mut i, "--frame")?, "--frame")?,
             "--level" => level = parse_level(next_arg(args, &mut i, "--level")?)?,
             "-o" | "--output" => output = Some(next_arg(args, &mut i, "--output")?.to_string()),
@@ -492,7 +515,9 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
                 print_usage();
                 return Ok(());
             }
-            other if other.starts_with('-') => return Err(format!("unknown info option '{other}'")),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown info option '{other}'"))
+            }
             pos => {
                 if path.is_some() {
                     return Err("info accepts a single <IN.sgp> path".into());
@@ -504,6 +529,9 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 
     let path = path.ok_or_else(|| "info requires <IN.sgp>".to_string())?;
     let sgp = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if sub_gridpack_core::read_header(&sgp).is_ok_and(|hdr| hdr.is_volumetric_3d()) {
+        return vol3d_cli::print_info_vol3d(&path, &sgp, json);
+    }
     let layout = inspect_container(&sgp)?;
     let h = &layout.header;
     let tile_size = 1u32 << h.tile_shift;
@@ -619,7 +647,10 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     println!("compression_ratio {:.2}x", layout.compression_ratio());
     println!("dimensions {}x{}", h.width, h.height);
     println!("frame_count {}", h.frame_count);
-    println!("tile_size {} ({}x{} tiles)", tile_size, h.tile_cols, h.tile_rows);
+    println!(
+        "tile_size {} ({}x{} tiles)",
+        tile_size, h.tile_cols, h.tile_rows
+    );
     println!(
         "error_mode {} error_bound {}",
         error_mode_name(h.error_mode),
@@ -717,10 +748,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 
     let path = path.ok_or_else(|| "verify requires <IN.sgp>".to_string())?;
     let sgp = fs::read(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if sub_gridpack_core::read_header(&sgp).is_ok_and(|hdr| hdr.is_volumetric_3d()) {
+        return vol3d_cli::verify_vol3d(&path, &sgp, reference.as_deref(), single_frame);
+    }
     let layout = inspect_container(&sgp)?;
     let h = &layout.header;
     let has_nodata = (h.flags & FLAG_HAS_NODATA) != 0;
-    let nodata_opt = if has_nodata { Some(h.nodata_bits) } else { None };
+    let nodata_opt = if has_nodata {
+        Some(h.nodata_bits)
+    } else {
+        None
+    };
     let cells = (h.width as usize) * (h.height as usize);
 
     let frame_indices: Vec<u32> = match single_frame {
@@ -850,10 +888,8 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
                 }
             }
             "--error-bound" => {
-                opts.error_bound = parse_f32(
-                    next_arg(args, &mut i, "--error-bound")?,
-                    "--error-bound",
-                )?;
+                opts.error_bound =
+                    parse_f32(next_arg(args, &mut i, "--error-bound")?, "--error-bound")?;
                 if opts.error_bound <= 0.0 {
                     return Err("--error-bound must be > 0".into());
                 }

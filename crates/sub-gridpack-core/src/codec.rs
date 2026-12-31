@@ -463,8 +463,7 @@ fn encode_series_impl<O: TileOps>(
 
     for (frame_idx, frame) in frames.iter().enumerate() {
         let is_keyframe = frame_idx == 0
-            || (keyframe_interval > 0
-                && (frame_idx as u32).rem_euclid(keyframe_interval) == 0);
+            || (keyframe_interval > 0 && (frame_idx as u32).rem_euclid(keyframe_interval) == 0);
         let next_is_keyframe = frame_idx + 1 < frames.len()
             && keyframe_interval > 0
             && ((frame_idx + 1) as u32).rem_euclid(keyframe_interval) == 0;
@@ -1106,6 +1105,9 @@ fn decode_roi_with_header_into_inner<O: TileOps>(
     use_parallel: bool,
     out: &mut Vec<f32>,
 ) -> Result<DecodedGridMeta, GridError> {
+    if header.is_volumetric_3d() {
+        return Err(GridError::InvalidFlags(header.flags));
+    }
     if frame_idx >= header.frame_count {
         return Err(GridError::FrameOutOfBounds {
             frame_idx,
@@ -1229,7 +1231,9 @@ fn decode_roi_with_header_into_inner<O: TileOps>(
             bands.push((ty, copy_ly0 - tile_ly0, copy_h, band));
         }
         if !rem.is_empty() {
-            return Err(GridError::CorruptTilePayload("tile band partition mismatch"));
+            return Err(GridError::CorruptTilePayload(
+                "tile band partition mismatch",
+            ));
         }
     }
 
@@ -1276,15 +1280,13 @@ fn decode_roi_with_header_into_inner<O: TileOps>(
                             ));
                         }
                     }
-                    col_slices
-                        .into_par_iter()
-                        .enumerate()
-                        .try_for_each_init(TileScratch::new, |scratch, (col_idx, mut dst_rows)| {
+                    col_slices.into_par_iter().enumerate().try_for_each_init(
+                        TileScratch::new,
+                        |scratch, (col_idx, mut dst_rows)| {
                             let tx = tx0 + col_idx;
                             let (has_mask, tw, _th, tile_lw, tile_lh) =
                                 ctx.decode_tile_chain::<O>(ty, tx, scratch)?;
-                            let tile_values =
-                                scratch.decoded_values(level_num, tile_lw * tile_lh);
+                            let tile_values = scratch.decoded_values(level_num, tile_lw * tile_lh);
                             let tile_mask = if has_mask {
                                 Some(scratch.mask_buf.as_slice())
                             } else {
@@ -1300,7 +1302,8 @@ fn decode_roi_with_header_into_inner<O: TileOps>(
                                 local_y0,
                             );
                             Ok(())
-                        })
+                        },
+                    )
                 },
             )?;
         }

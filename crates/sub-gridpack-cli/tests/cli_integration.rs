@@ -52,7 +52,10 @@ fn bin() -> PathBuf {
             return candidate;
         }
     }
-    panic!("could not locate sub-gridpack binary near {}", exe.display());
+    panic!(
+        "could not locate sub-gridpack binary near {}",
+        exe.display()
+    );
 }
 
 fn run_ok(args: &[&str]) -> String {
@@ -99,7 +102,8 @@ fn make_asymmetric_grid(width: u32, height: u32, with_nodata: bool) -> Vec<f32> 
             let xf = x as f32;
             let yf = y as f32;
             // Strictly asymmetric slope in X and Y so flips or transposes fail immediately.
-            out[y * w + x] = 100.0 + 0.75 * xf + 2.25 * yf + 3.0 * (xf * 0.05).sin() * (yf * 0.04).cos();
+            out[y * w + x] =
+                100.0 + 0.75 * xf + 2.25 * yf + 3.0 * (xf * 0.05).sin() * (yf * 0.04).cos();
         }
     }
     if with_nodata {
@@ -204,7 +208,10 @@ fn cli_pack_info_unpack_roi_verify_roundtrip() {
         "l1",
     ]);
     let dec_l1 = read_f32_le(&raw_l1);
-    assert_eq!(dec_l1.len(), (width.div_ceil(4) * height.div_ceil(4)) as usize);
+    assert_eq!(
+        dec_l1.len(),
+        (width.div_ceil(4) * height.div_ceil(4)) as usize
+    );
 
     // Extract an asymmetric ROI spanning tile boundaries and confirm bit-identity with full L3 decode.
     let (rx, ry, rw, rh) = (45u32, 50u32, 70u32, 65u32);
