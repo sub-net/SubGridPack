@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_GRIDPACK_VERSION_MAJOR 0
-#define SUB_GRIDPACK_VERSION_MINOR 5
+#define SUB_GRIDPACK_VERSION_MINOR 6
 #define SUB_GRIDPACK_VERSION_PATCH 0
-#define SUB_GRIDPACK_VERSION_STRING "0.5.0"
+#define SUB_GRIDPACK_VERSION_STRING "0.6.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_GRIDPACK_OK 0
