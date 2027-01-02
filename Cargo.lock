@@ -91,7 +91,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sub-gridpack-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "sub-gridpack-core",
  "sub-gridpack-simd",
@@ -99,14 +99,14 @@ dependencies = [
 
 [[package]]
 name = "sub-gridpack-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "sub-gridpack-ffi"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "sub-gridpack-core",
  "sub-gridpack-simd",
@@ -114,14 +114,14 @@ dependencies = [
 
 [[package]]
 name = "sub-gridpack-simd"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "sub-gridpack-core",
 ]
 
 [[package]]
 name = "sub-gridpack-wasm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "sub-gridpack-core",
  "wasm-bindgen",
