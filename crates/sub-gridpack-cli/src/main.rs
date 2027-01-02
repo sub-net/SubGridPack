@@ -8,6 +8,7 @@ mod vol3d_cli;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process;
 
 use sub_gridpack_core::{compute_rel_error_bound, DecodeLevel, ErrorBound, GridSpec, Roi};
@@ -178,12 +179,52 @@ fn read_raw_f32(path: &str, expected_count: usize) -> Result<Vec<f32>, String> {
     Ok(values)
 }
 
+pub(crate) fn write_bytes_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = Path::new(path);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = process::id();
+    let mut seq = 0u32;
+    let (tmp_path, mut file) = loop {
+        let candidate = parent.join(format!(".sgp-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && seq < 1024 => {
+                seq += 1;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file '{}' for '{path}': {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    };
+    let res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target)
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write '{path}': {e}"));
+    }
+    Ok(())
+}
+
 fn write_raw_f32(path: &str, values: &[f32]) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for &v in values {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    fs::write(path, bytes).map_err(|e| format!("failed to write '{path}': {e}"))
+    write_bytes_atomic(path, &bytes)
 }
 
 fn cmd_pack(args: &[String]) -> Result<(), String> {
@@ -377,7 +418,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         }
     };
 
-    fs::write(&output_path, &sgp).map_err(|e| format!("failed to write '{output_path}': {e}"))?;
+    write_bytes_atomic(&output_path, &sgp)?;
     let raw_bytes = (cells as u64) * u64::from(frames) * 4;
     let ratio = (raw_bytes as f64) / (sgp.len().max(1) as f64);
     println!(

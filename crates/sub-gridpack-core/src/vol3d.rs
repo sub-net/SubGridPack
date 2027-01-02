@@ -36,7 +36,7 @@ use crate::format::{
     MAX_FRAMES, MIN_BRICK_SHIFT, VERSION_VOLUMETRIC, VOL3D_EXT_LEN,
 };
 use crate::rans::{encode_rans_with_scratch, RansEncScratch, RansScratch};
-use crate::stz::{abs_f32, encode_finite_nodata_bits};
+use crate::stz::{abs_f32, canonical_pred_bits, encode_finite_nodata_bits};
 
 /// Fixed byte size of one 3D brick index entry (`brick_offset: u64`, 3x `u32` lens, `brick_crc32: u32`).
 pub const BRICK_INDEX_ENTRY_LEN: usize = 24;
@@ -294,6 +294,11 @@ impl Vol3DHeaderExt {
         if !l1_coarse_mult.is_finite() || l1_coarse_mult < 1.0 {
             return Err(GridError::InvalidErrorBound);
         }
+        if header.error_mode == ERROR_MODE_ABS
+            && !(header.error_bound * l1_coarse_mult * STEP_MULT_L1C).is_finite()
+        {
+            return Err(GridError::InvalidErrorBound);
+        }
         check_volume_caps(
             header.width,
             header.height,
@@ -491,9 +496,6 @@ fn validate_volume_finiteness(
     nodata_bits: Option<u32>,
     is_lossless: bool,
 ) -> Result<(), GridError> {
-    if is_lossless {
-        return Ok(());
-    }
     match nodata_bits {
         None => {
             if frame.iter().any(|v| !v.is_finite()) {
@@ -501,8 +503,22 @@ fn validate_volume_finiteness(
             }
         }
         Some(nd) => {
-            if frame.iter().any(|v| !v.is_finite() && v.to_bits() != nd) {
-                return Err(GridError::NonFiniteInput);
+            if is_lossless {
+                // In lossless mode (including Abs(0.0)/Rel(0.0)), every non-finite sample
+                // must match `nodata_bits` bit-for-bit so round-trip never canonicalizes NaN payloads.
+                if frame.iter().any(|v| !v.is_finite() && v.to_bits() != nd) {
+                    return Err(GridError::NonFiniteInput);
+                }
+            } else {
+                let nd_is_nan = f32::from_bits(nd).is_nan();
+                for &v in frame {
+                    if !v.is_finite() {
+                        let is_expected_nd = (nd_is_nan && v.is_nan()) || v.to_bits() == nd;
+                        if !is_expected_nd {
+                            return Err(GridError::NonFiniteInput);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1582,7 +1598,7 @@ fn encode_brick(
                     };
                     let actual_d = target - base;
                     l1_delta[idx3(x, y, z, dims.l1_w, dims.l1_h)] = actual_d;
-                    l1_xors.push(target.to_bits() ^ pred.to_bits());
+                    l1_xors.push(target.to_bits() ^ canonical_pred_bits(pred));
                 }
             }
         }
@@ -1635,7 +1651,7 @@ fn encode_brick(
                             p_delta
                         };
                         l2_grid[idx3(x, y, z, dims.l2_w, dims.l2_h)] = target - base;
-                        l2_xors.push(target.to_bits() ^ pred.to_bits());
+                        l2_xors.push(target.to_bits() ^ canonical_pred_bits(pred));
                         x += 2;
                     }
                     y += 2;
@@ -1685,7 +1701,7 @@ fn encode_brick(
                         } else {
                             p_delta
                         };
-                        l3_xors.push(target.to_bits() ^ pred.to_bits());
+                        l3_xors.push(target.to_bits() ^ canonical_pred_bits(pred));
                         x += 2;
                     }
                     y += 2;
@@ -1709,6 +1725,9 @@ fn encode_brick(
     let eb_l2 = scale_eb_down(effective_eb, 0.75);
     let eb_l3 = effective_eb;
     let step_l1c = eb_l1c * STEP_MULT_L1C;
+    if !eb_l1c.is_finite() || !step_l1c.is_finite() {
+        return Err(GridError::InvalidErrorBound);
+    }
     let step_l1f = eb_l1f * STEP_MULT_L1F;
     let step_l2 = eb_l2 * STEP_MULT_L2;
     let step_l3 = eb_l3 * STEP_MULT_L3;
@@ -1945,7 +1964,7 @@ fn decode_brick_level<R: RansDecoder>(
                     } else {
                         p_delta
                     };
-                    let val = f32::from_bits(pred.to_bits() ^ l1_xors[xi]);
+                    let val = f32::from_bits(canonical_pred_bits(pred) ^ l1_xors[xi]);
                     xi += 1;
                     let li = idx3(x, y, z, dims.l1_w, dims.l1_h);
                     l1_delta[li] = val - base;
@@ -2004,7 +2023,7 @@ fn decode_brick_level<R: RansDecoder>(
                         } else {
                             p_delta
                         };
-                        let val = f32::from_bits(pred.to_bits() ^ l2_xors[xi]);
+                        let val = f32::from_bits(canonical_pred_bits(pred) ^ l2_xors[xi]);
                         xi += 1;
                         let l2i = idx3(x, y, z, dims.l2_w, dims.l2_h);
                         l2_delta[l2i] = val - base;
@@ -2067,7 +2086,7 @@ fn decode_brick_level<R: RansDecoder>(
                         } else {
                             p_delta
                         };
-                        let val = f32::from_bits(pred.to_bits() ^ l3_xors[xi]);
+                        let val = f32::from_bits(canonical_pred_bits(pred) ^ l3_xors[xi]);
                         xi += 1;
                         l3_recon[idx3(x, y, z, dims.bw, dims.bh)] = val;
                         x += 2;
@@ -2086,6 +2105,9 @@ fn decode_brick_level<R: RansDecoder>(
 
     // Lossy decode
     let step_l1c = effective_eb * l1_coarse_mult * STEP_MULT_L1C;
+    if !step_l1c.is_finite() {
+        return Err(GridError::InvalidErrorBound);
+    }
     let step_l1f = scale_eb_down(effective_eb, 0.5) * STEP_MULT_L1F;
     let step_l2 = scale_eb_down(effective_eb, 0.75) * STEP_MULT_L2;
     let step_l3 = effective_eb * STEP_MULT_L3;

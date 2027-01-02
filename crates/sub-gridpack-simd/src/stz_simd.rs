@@ -200,7 +200,7 @@ pub fn quantize_iframe_fast(
     if n == 0 {
         return true;
     }
-    if out.len() < n {
+    if tgts.len() < n || preds.len() < n || out.len() < n || syms.len() < n {
         return false;
     }
     if !(eb_safe > 0.0 && inv_step > 0.0 && inv_step.is_finite()) {

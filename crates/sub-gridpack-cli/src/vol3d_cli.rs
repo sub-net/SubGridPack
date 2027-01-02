@@ -13,7 +13,7 @@ use sub_gridpack_simd::{decode_roi3d, decode_volume};
 use crate::inspect::error_mode_name;
 use crate::{
     next_arg, parse_f32, parse_f64, parse_level, parse_nodata, parse_u32, read_raw_f32,
-    write_raw_f32,
+    write_bytes_atomic, write_raw_f32,
 };
 
 fn parse_brick_size(s: &str, name: &str) -> Result<u32, String> {
@@ -209,8 +209,8 @@ pub fn cmd_pack3d(args: &[String]) -> Result<(), String> {
     };
     let sgp = encode_volume_series(&spec, &frame_refs, bound, &opts)
         .map_err(|e| format!("SGP1 v5 encode failed: {e}"))?;
-    fs::write(&out_path, &sgp).map_err(|e| format!("failed to write '{out_path}': {e}"))?;
-    let raw_bytes = total * 4;
+    write_bytes_atomic(&out_path, &sgp)?;
+    let raw_bytes = (total as u64) * 4;
     let ratio = (raw_bytes as f64) / (sgp.len() as f64);
     println!(
         "packed3d {} -> {}x{}x{}x{} raw_bytes={} sgp_bytes={} ratio={:.2}x bricks={}x{}x{}",

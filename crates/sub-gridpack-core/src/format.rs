@@ -216,6 +216,9 @@ impl SgpHeader {
             return Err(GridError::InvalidFlags(flags));
         }
         let is_vol3d = (flags & FLAG_VOLUMETRIC_3D) != 0;
+        if is_vol3d != (version == VERSION_VOLUMETRIC) {
+            return Err(GridError::InvalidFlags(flags));
+        }
 
         let error_mode = data[6];
         if error_mode > ERROR_MODE_LOSSLESS {
@@ -405,6 +408,7 @@ pub(crate) fn parse_frame_directory_at(
     }
 
     let mut entries = Vec::with_capacity(header.frame_count as usize);
+    let mut prev_end = dir_end as u64;
     let file_len = sgp.len() as u64;
     for i in 0..header.frame_count as usize {
         let base = dir_start + i * FRAME_DIR_ENTRY_LEN;
@@ -417,7 +421,7 @@ pub(crate) fn parse_frame_directory_at(
         if i == 0 && frame_kind != FRAME_KIND_KEYFRAME {
             return Err(GridError::InvalidFrameKind(frame_kind));
         }
-        if frame_offset < dir_end as u64 {
+        if frame_offset < prev_end {
             return Err(GridError::InvalidFrameDirectory);
         }
         let frame_end = frame_offset
@@ -426,6 +430,7 @@ pub(crate) fn parse_frame_directory_at(
         if frame_end > file_len {
             return Err(GridError::TruncatedInput);
         }
+        prev_end = frame_end;
         entries.push(FrameDirEntry {
             frame_offset,
             frame_byte_len,

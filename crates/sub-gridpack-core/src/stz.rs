@@ -821,7 +821,7 @@ fn parse_deq_and_patches_into<R: RansDecoder>(
 /// Canonicalize non-finite lossless predictors (`±Inf` / arithmetic `NaN`) to `0u32` so
 /// lossless XOR bitstreams never depend on target/ISA-specific arithmetic NaN payloads.
 #[inline(always)]
-fn canonical_pred_bits(pred: f32) -> u32 {
+pub(crate) fn canonical_pred_bits(pred: f32) -> u32 {
     if pred.is_finite() {
         pred.to_bits()
     } else {
